@@ -892,10 +892,10 @@
     </div>
 
     <!-- Manual job import -->
-    <div class="modal" id="job-import-modal" role="dialog" aria-modal="true" aria-labelledby="job-import-title" aria-hidden="true" inert>
+    <div class="modal" id="job-import-modal" role="dialog" aria-modal="true" aria-labelledby="job-import-dialog-title" aria-hidden="true" inert>
         <div class="modal-content">
             <div class="modal-header">
-                <h2 id="job-import-title">Add Job Posting by URL</h2>
+                <h2 id="job-import-dialog-title">Add Job Posting by URL</h2>
                 <button type="button" class="close-modal-btn" id="close-job-import-modal" aria-label="Close job import"><i class="fa-solid fa-xmark" aria-hidden="true"></i></button>
             </div>
             <form id="job-import-form">
@@ -1132,6 +1132,9 @@
                         </a>
                         <a class="btn btn-secondary" id="download-resume-docx-btn" download>
                             <i class="fa-solid fa-file-word"></i> <span data-i18n="materials.resume_docx">Download Accessible DOCX</span>
+                        </a>
+                        <a class="btn btn-secondary" id="download-cover-letter-pdf-btn" download>
+                            <i class="fa-solid fa-file-pdf"></i> <span data-i18n="materials.cover_letter_pdf">Download Cover Letter PDF</span>
                         </a>
                         <a class="btn btn-secondary" id="download-cover-letter-btn" download>
                             <i class="fa-solid fa-file-lines"></i> <span data-i18n="materials.cover_letter_txt">Download Cover Letter TXT</span>
