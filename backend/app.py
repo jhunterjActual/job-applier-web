@@ -2458,20 +2458,23 @@ def _tailor_resume_endpoint(job_id: int, operation: OperationToken) -> dict:
         conn.close()
     
     operation.update_progress("generating_materials", completed=1, total=5)
-    ai_settings = settings_from_profile(profile)
-    maps_settings = maps_settings_from_profile(profile)
-    res = tailor_resume_and_cover_letter(
-        base_resume_text=profile["base_resume_text"],
-        job_title=job["title"],
-        company_name=job["company"],
-        job_description=job["description"],
-        api_key=ai_settings.api_key,
-        resume_mode=profile["resume_mode"] or "general_professional",
-        cancel_check=operation.checkpoint,
-        ai_provider=ai_settings.provider,
-        ai_model=ai_settings.model,
-        professional_evidence=source_professional_evidence,
-    )
+    try:
+        ai_settings = settings_from_profile(profile)
+        maps_settings = maps_settings_from_profile(profile)
+        res = tailor_resume_and_cover_letter(
+            base_resume_text=profile["base_resume_text"],
+            job_title=job["title"],
+            company_name=job["company"],
+            job_description=job["description"],
+            api_key=ai_settings.api_key,
+            resume_mode=profile["resume_mode"] or "general_professional",
+            cancel_check=operation.checkpoint,
+            ai_provider=ai_settings.provider,
+            ai_model=ai_settings.model,
+            professional_evidence=source_professional_evidence,
+        )
+    except AIProviderError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
     operation.checkpoint()
     if not res.get("success"):
         raise HTTPException(status_code=500, detail=res.get("error", "Tailoring failed."))

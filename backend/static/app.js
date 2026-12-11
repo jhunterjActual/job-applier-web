@@ -3621,9 +3621,22 @@ async function tailorResumeForJob(jobId) {
             method: "POST",
             headers: operationHeaders(operation)
         });
-        const result = await res.json();
+        const rawText = await res.text();
+        let result = null;
+        if (rawText) {
+            try {
+                result = JSON.parse(rawText);
+            } catch {
+                result = null;
+            }
+        }
+        const fallbackErrorMsg = res.status === 504
+            ? "The server timed out while tailoring materials (HTTP 504). Try again."
+            : (res.ok
+                ? "The server returned an unreadable tailoring response."
+                : `The server returned HTTP ${res.status} while tailoring materials.`);
         
-        if (result.cancelled) {
+        if (result?.cancelled) {
             finishTailorProgress(
                 operation,
                 "cancelled",
@@ -3632,7 +3645,7 @@ async function tailorResumeForJob(jobId) {
             hideLoading();
             logActivity("Tailoring Stopped", result.message, "warning");
             alert(result.message);
-        } else if (result.success) {
+        } else if (res.ok && result?.success) {
             const outcome = result.outcome === "completed_with_review"
                 ? "completed_with_review"
                 : "completed";
@@ -3656,25 +3669,27 @@ async function tailorResumeForJob(jobId) {
             // Show review materials
             viewTailoredMaterials(jobId);
         } else {
+            const errorMsg = result?.detail || result?.error || result?.message || fallbackErrorMsg || "Unknown error";
             finishTailorProgress(
                 operation,
                 "failed",
-                "Tailoring could not be completed."
+                errorMsg
             );
             hideLoading();
-            const errorMsg = result.detail || result.error || "Unknown error";
+            logActivity("Tailoring Failed", errorMsg, "error");
             alert("Tailoring failed: " + errorMsg);
         }
     } catch (e) {
+        const errorMsg = e?.message || "Tailoring could not be completed.";
         finishTailorProgress(
             operation,
             "failed",
-            "Tailoring could not be completed."
+            errorMsg
         );
         hideLoading();
         console.error(e);
-        logActivity("Tailoring Failed", "Could not call API to tailor resume details.", "error");
-        alert(e.message || "Tailoring could not be completed.");
+        logActivity("Tailoring Failed", errorMsg, "error");
+        alert(errorMsg);
     } finally {
         stopTailorStatusPolling(operation);
     }

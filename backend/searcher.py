@@ -553,6 +553,63 @@ def _adp_job_details(page) -> dict:
     }
 
 
+def _usajobs_job_details(page, posting: dict) -> dict:
+    """Extract full announcement sections from USAJOBS rather than its short JSON-LD blurb."""
+    try:
+        page.wait_for_selector(
+            "#joa-duties, #joa-requirements, #joa-summary, .apply-joa-defaults",
+            timeout=6000,
+        )
+    except Exception:
+        pass
+
+    sections: list[str] = []
+    seen: set[str] = set()
+    for selector in (
+        "#joa-summary",
+        "#joa-duties",
+        "#joa-requirements",
+        "#joa-evaluation",
+        "#joa-required-documents",
+        "#joa-how-to-apply",
+    ):
+        raw_text = _selector_text(page, selector)
+        if not raw_text:
+            continue
+        cleaned = re.sub(r"(?m)^\s*Help\s*$\n?", "", raw_text).strip()
+        if cleaned and cleaned not in seen:
+            seen.add(cleaned)
+            sections.append(cleaned)
+
+    description = "\n\n".join(sections)
+    if not description:
+        description = _largest_text(
+            page,
+            ".apply-joa-defaults, #main_content, main, article",
+        )
+    if not description:
+        description = _plain_text(posting.get("description"))
+
+    organization = posting.get("hiringOrganization") or {}
+    structured_meta = _structured_job_metadata(posting)
+    return {
+        "title": (
+            _plain_text(posting.get("title"))
+            or _selector_text(page, ".usajobs-joa-banner__title, h1")
+        ),
+        "company": (
+            _plain_text(organization)
+            or _selector_text(page, ".usajobs-joa-banner__agency")
+            or _selector_text(page, ".usajobs-joa-banner__dept")
+        ),
+        "description": description,
+        "location": _job_location_from_json_ld(posting),
+        "work_arrangement": structured_meta["work_arrangement"],
+        "employment_type": structured_meta["employment_type"],
+        "compensation": structured_meta["compensation"],
+    }
+
+
 def _select_job_content_scope(page) -> tuple[object, dict, bool]:
     """Prefer readable job data in a child frame while retaining the main page fallback."""
     scope = page
@@ -1423,6 +1480,14 @@ def _scrape_job_details_browser(url: str, allow_partial: bool = False, diagnosti
 
             elif hostname == "workforcenow.adp.com":
                 details.update(_adp_job_details(page))
+
+            elif hostname == "usajobs.gov" or hostname.endswith(".usajobs.gov"):
+                posting = _job_posting_json_ld(page)
+                if _structured_posting_expired(posting, details["url"]):
+                    return _reject_job_fetch(
+                        diagnostic, "stale", "The posting's explicit expiration timestamp has passed.",
+                    )
+                details.update(_usajobs_job_details(page, posting))
 
             else:
                 scope, posting, has_embedded_frames = _select_job_content_scope(page)
