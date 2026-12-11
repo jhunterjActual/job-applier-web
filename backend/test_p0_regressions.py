@@ -487,6 +487,39 @@ class AIProviderAbstractionTests(unittest.TestCase):
         self.assertEqual("rate_limit", ai_providers_module._gemini_error(
             RuntimeError("rate limit exceeded")).code)
 
+    def test_gemini_timeout_and_server_status_errors_give_actionable_diagnostics(self) -> None:
+        timeout_result = ai_providers_module._gemini_error(TimeoutError("PRIVATE"))
+        self.assertEqual("timeout", timeout_result.code)
+        self.assertNotIn("PRIVATE", str(timeout_result))
+
+        for status, expected_code in (
+            (503, "provider_error"),
+            (500, "provider_error"),
+            (504, "timeout"),
+        ):
+            with self.subTest(status=status):
+                error = ai_providers_module.errors.APIError(
+                    status,
+                    {"error": {"message": "PRIVATE backend detail"}},
+                )
+                result = ai_providers_module._gemini_error(error)
+                self.assertEqual(expected_code, result.code)
+                self.assertIn(f"HTTP {status}", str(result))
+                self.assertNotIn("PRIVATE", str(result))
+
+        for reason, expected_code in (
+            ("API_KEY_EXPIRED", "authentication"),
+            ("BILLING_DISABLED", "permission"),
+        ):
+            with self.subTest(reason=reason):
+                error = ai_providers_module.errors.APIError(
+                    400,
+                    {"error": {"message": "PRIVATE", "details": [{"reason": reason}]}},
+                )
+                result = ai_providers_module._gemini_error(error)
+                self.assertEqual(expected_code, result.code)
+                self.assertNotIn("PRIVATE", str(result))
+
 
 class MapsProviderAbstractionTests(unittest.TestCase):
     class FakeResponse:
@@ -6602,6 +6635,22 @@ class SavedSearchWriteRepositoryTests(unittest.TestCase):
         self.assertIn(".tailor-progress-status", css_source)
         self.assertIn("font-variant-numeric: tabular-nums", css_source)
 
+    def test_tailoring_frontend_parses_non_json_responses_and_surfaces_error(self) -> None:
+        script_source = (Path(__file__).parent / "static" / "app.js").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn("const rawText = await res.text();", script_source)
+        self.assertIn("result = JSON.parse(rawText);", script_source)
+        self.assertIn(
+            "The server timed out while tailoring materials (HTTP 504). Try again.",
+            script_source,
+        )
+        self.assertIn(
+            'logActivity("Tailoring Failed", errorMsg, "error");',
+            script_source,
+        )
+        self.assertIn('alert("Tailoring failed: " + errorMsg);', script_source)
+
 
 class WebAuthenticationTests(unittest.TestCase):
     def setUp(self):
@@ -11002,6 +11051,67 @@ class SearchQualityTests(unittest.TestCase):
         self.assertEqual("hybrid", details["work_arrangement"])
         self.assertEqual("$135,000 To $165,000 Annually", details["compensation"])
         self.assertIn("leading data architecture", details["description"])
+
+    def test_usajobs_job_view_combines_announcement_sections_over_short_json_ld(self) -> None:
+        class Element:
+            def __init__(self, text):
+                self.text = text
+
+            def inner_text(self):
+                return self.text
+
+        class Page:
+            values = {
+                "#joa-summary": 'Summary\nClick on "Learn more about this agency" button below for IMPORTANT additional information.',
+                "#joa-duties": "Duties\nHelp\n1. Design enterprise software and data architectures across multi-year programs.",
+                "#joa-requirements": "Requirements\nHelp\nU.S. Citizenship Required\nOne year of specialized experience.",
+                "#joa-evaluation": "How you will be evaluated\nApplicants will be evaluated on technical leadership and architecture.",
+            }
+
+            def __init__(self):
+                self.waits = []
+
+            def wait_for_selector(self, selector, timeout):
+                self.waits.append((selector, timeout))
+
+            def query_selector(self, selector):
+                value = self.values.get(selector)
+                return Element(value) if value else None
+
+            def query_selector_all(self, _selector):
+                return []
+
+        posting = {
+            "title": "INFORMATION TECHNOLOGY SPECIALIST (ENTARCH)",
+            "hiringOrganization": {"name": "IC - Air Force NASIC"},
+            "description": 'Click on "Learn more about this agency" button below for IMPORTANT additional information.',
+            "jobLocation": [
+                {
+                    "@type": "Place",
+                    "address": {
+                        "@type": "PostalAddress",
+                        "addressLocality": "Wright-Patterson AFB",
+                        "addressRegion": "OH",
+                    },
+                }
+            ],
+            "baseSalary": {
+                "@type": "MonetaryAmount",
+                "currency": "USD",
+                "value": {"@type": "QuantitativeValue", "value": 148275, "unitText": "YEAR"},
+            },
+        }
+        page = Page()
+        details = searcher_module._usajobs_job_details(page, posting)
+
+        self.assertEqual("INFORMATION TECHNOLOGY SPECIALIST (ENTARCH)", details["title"])
+        self.assertEqual("IC - Air Force NASIC", details["company"])
+        self.assertEqual("Wright-Patterson AFB, OH", details["location"])
+        self.assertEqual("USD 148,275 per year", details["compensation"])
+        self.assertIn("Design enterprise software and data architectures", details["description"])
+        self.assertIn("One year of specialized experience.", details["description"])
+        self.assertIn("How you will be evaluated", details["description"])
+        self.assertNotRegex(details["description"], r"(?m)^Help$")
 
     def test_json_ld_location_normalizes_structured_country_values(self) -> None:
         posting = {

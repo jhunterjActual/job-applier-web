@@ -185,7 +185,7 @@ def _validated_data(raw_text: str, schema: type[BaseModel], provider: str) -> di
 
 
 def _gemini_error(exc: Exception) -> AIProviderError:
-    if isinstance(exc, httpx.TimeoutException):
+    if isinstance(exc, (httpx.TimeoutException, TimeoutError)):
         return AIProviderError("gemini", "timeout", "Google Gemini timed out. Try again later.")
     if isinstance(exc, httpx.TransportError):
         return AIProviderError("gemini", "network", "Google Gemini could not be reached. Try again later.")
@@ -196,12 +196,24 @@ def _gemini_error(exc: Exception) -> AIProviderError:
         details = exc.details if isinstance(exc.details, dict) else {}
         error = details.get("error", details)
         reasons = error.get("details", []) if isinstance(error, dict) else []
-        if isinstance(reasons, list) and any(
-            isinstance(item, dict) and item.get("reason") == "API_KEY_INVALID"
-            for item in reasons
-        ):
+        reason_codes = {
+            item.get("reason")
+            for item in (reasons if isinstance(reasons, list) else [])
+            if isinstance(item, dict) and isinstance(item.get("reason"), str)
+        }
+        if reason_codes & {"API_KEY_INVALID", "API_KEY_EXPIRED"}:
             return AIProviderError("gemini", "authentication", "Google Gemini rejected the saved API key.")
-        return AIProviderError("gemini", "unsupported_request", "Google Gemini rejected the request configuration. Check the selected model.")
+        if reason_codes & {"API_KEY_SERVICE_BLOCKED", "BILLING_DISABLED"}:
+            return AIProviderError(
+                "gemini",
+                "permission",
+                "Google Gemini denied access for the saved API key. Check API access and billing.",
+            )
+        return AIProviderError(
+            "gemini",
+            "unsupported_request",
+            "Google Gemini rejected the request configuration (HTTP 400). Check the selected model.",
+        )
     message = str(exc).lower()
     if status == 401 or (status is None and ("api key" in message or "unauth" in message or "401" in message)):
         return AIProviderError("gemini", "authentication", "Google Gemini rejected the saved API key.")
@@ -215,6 +227,30 @@ def _gemini_error(exc: Exception) -> AIProviderError:
         return AIProviderError("gemini", "model_unavailable", "The selected Google Gemini model is unavailable for this API key.")
     if status == 403 or (status is None and ("403" in message or "permission" in message)):
         return AIProviderError("gemini", "permission", "Google Gemini denied access for the saved API key and selected model.")
+    if status == 504:
+        return AIProviderError(
+            "gemini",
+            "timeout",
+            "Google Gemini timed out before completing the request (HTTP 504). Try again later.",
+        )
+    if status == 503:
+        return AIProviderError(
+            "gemini",
+            "provider_error",
+            "Google Gemini is temporarily overloaded or unavailable (HTTP 503). Wait a moment and try again.",
+        )
+    if isinstance(status, int) and not isinstance(status, bool) and 500 <= status < 600:
+        return AIProviderError(
+            "gemini",
+            "provider_error",
+            f"Google Gemini encountered a temporary server error (HTTP {status}). Try again later.",
+        )
+    if isinstance(status, int) and not isinstance(status, bool):
+        return AIProviderError(
+            "gemini",
+            "provider_error",
+            f"Google Gemini returned HTTP {status} and could not complete the request. Try again later.",
+        )
     return AIProviderError(
         "gemini",
         "provider_error",
@@ -257,7 +293,12 @@ def _generate_gemini(
 
     contracts.observe_usage('gemini', getattr(response, 'usage_metadata', None))
     _check_gemini_completion(response)
-    parsed = getattr(response, "parsed", None)
+    try:
+        parsed = getattr(response, "parsed", None)
+    except AIProviderError:
+        raise
+    except Exception as exc:
+        raise _gemini_error(exc) from exc
     if isinstance(parsed, schema):
         return _validated_data(parsed.model_dump_json(), schema, 'gemini')
     if parsed is not None:
@@ -271,7 +312,13 @@ def _generate_gemini(
                 "invalid_response",
                 "Google Gemini returned structured output that could not be validated. Try again or choose another model.",
             ) from exc
-    return _validated_data(getattr(response, "text", ""), schema, "gemini")
+    try:
+        raw_text = getattr(response, "text", "")
+    except AIProviderError:
+        raise
+    except Exception as exc:
+        raise _gemini_error(exc) from exc
+    return _validated_data(raw_text, schema, "gemini")
 
 
 def _openai_http_error(exc: urllib.error.HTTPError) -> AIProviderError:
