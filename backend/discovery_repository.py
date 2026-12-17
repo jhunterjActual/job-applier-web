@@ -118,6 +118,10 @@ class DiscoveryRepository(Protocol):
     def persist_source_diagnostics(self, search_result: dict | None, recorded_at: datetime) -> int: ...
     def list_source_diagnostics(self, limit: int = DEFAULT_HISTORY_LIMIT) -> dict[str, Any]: ...
     def clear_source_diagnostics(self) -> int: ...
+    def get_cursor(self, provider_key: str) -> dict[str, Any] | None: ...
+    def set_cursor(self, provider_key: str, last_cursor_page: int, last_seen_published_at: str = "") -> None: ...
+    def upsert_job_provenance(self, records: list[dict[str, Any]] | dict[str, Any]) -> int: ...
+    def get_job_provenance_map(self, urls: list[str] | None = None) -> dict[str, dict[str, Any]]: ...
 
 
 def _api_value(value: Any) -> Any:
@@ -731,6 +735,277 @@ class SQLiteDiscoveryRepository:
             write=True,
         )
 
+    def get_cursor(self, provider_key: str) -> dict[str, Any] | None:
+        key = str(provider_key or "").strip()[:120]
+        if not key or data_store_kind() != LOCAL_DATA_STORE:
+            return None
+
+        def load(connection: Any) -> dict[str, Any] | None:
+            try:
+                row = connection.execute(
+                    """
+                    SELECT provider_key, last_cursor_page, last_seen_published_at, updated_at
+                    FROM discovery_cursors
+                    WHERE provider_key = ?
+                    """,
+                    (key,),
+                ).fetchone()
+            except Exception:
+                return None
+            if not row:
+                return None
+            updated_raw = str(row["updated_at"] or "")
+            try:
+                updated_dt = datetime.fromisoformat(updated_raw.replace("Z", "+00:00"))
+                if updated_dt.tzinfo is None:
+                    updated_dt = updated_dt.replace(tzinfo=timezone.utc)
+                if datetime.now(timezone.utc) - updated_dt > timedelta(hours=24):
+                    return {
+                        "provider_key": key,
+                        "last_cursor_page": 0,
+                        "last_seen_published_at": str(row["last_seen_published_at"] or ""),
+                        "updated_at": updated_raw,
+                    }
+            except ValueError:
+                pass
+            return {
+                "provider_key": str(row["provider_key"]),
+                "last_cursor_page": max(0, int(row["last_cursor_page"] or 0)),
+                "last_seen_published_at": str(row["last_seen_published_at"] or ""),
+                "updated_at": updated_raw,
+            }
+
+        return self._run(load)
+
+    def set_cursor(
+        self,
+        provider_key: str,
+        last_cursor_page: int,
+        last_seen_published_at: str = "",
+    ) -> None:
+        key = str(provider_key or "").strip()[:120]
+        if not key or data_store_kind() != LOCAL_DATA_STORE:
+            return
+        page = max(0, int(last_cursor_page))
+        last_seen = str(last_seen_published_at or "").strip()[:64]
+        now = datetime.now(timezone.utc).isoformat()
+
+        def save(connection: Any) -> None:
+            try:
+                connection.execute(
+                    """
+                    INSERT INTO discovery_cursors (
+                        provider_key, last_cursor_page, last_seen_published_at, updated_at
+                    ) VALUES (?, ?, ?, ?)
+                    ON CONFLICT(provider_key) DO UPDATE SET
+                        last_cursor_page = excluded.last_cursor_page,
+                        last_seen_published_at = CASE
+                            WHEN excluded.last_seen_published_at != '' THEN excluded.last_seen_published_at
+                            ELSE discovery_cursors.last_seen_published_at
+                        END,
+                        updated_at = excluded.updated_at
+                    """,
+                    (key, page, last_seen, now),
+                )
+            except Exception:
+                return
+
+        self._run(save, write=True)
+
+    def upsert_job_provenance(self, records: list[dict[str, Any]] | dict[str, Any]) -> int:
+        if data_store_kind() != LOCAL_DATA_STORE:
+            return 0
+        items = [records] if isinstance(records, Mapping) else list(records or [])
+        if not items:
+            return 0
+
+        def upsert(connection: Any) -> int:
+            written = 0
+            now = datetime.now(timezone.utc).isoformat()
+            for raw in items:
+                if not isinstance(raw, Mapping):
+                    continue
+                canonical_url = canonicalize_job_url(str(raw.get("url") or ""))
+                if not canonical_url:
+                    continue
+                try:
+                    existing = connection.execute(
+                        """
+                        SELECT requisition_id, primary_source, also_seen_on_json,
+                               first_seen_at, last_seen_at, uncertain_duplicate,
+                               fit_breakdown_json, freshness_json
+                        FROM job_provenance WHERE url = ?
+                        """,
+                        (canonical_url,),
+                    ).fetchone()
+                except Exception:
+                    return 0
+
+                existing_also: list[str] = []
+                if existing and existing["also_seen_on_json"]:
+                    try:
+                        parsed_also = json.loads(existing["also_seen_on_json"])
+                        if isinstance(parsed_also, list):
+                            existing_also = [str(s).lower() for s in parsed_also if s]
+                    except (ValueError, TypeError):
+                        existing_also = []
+
+                primary_source = (
+                    str(existing["primary_source"]).lower()
+                    if existing and existing["primary_source"]
+                    else str(raw.get("primary_source") or "unknown").strip().lower()[:64]
+                )
+                incoming_also = raw.get("also_seen_on")
+                if isinstance(incoming_also, str):
+                    incoming_also = [incoming_also]
+                elif not isinstance(incoming_also, list):
+                    incoming_also = []
+                merged_also = [
+                    src
+                    for src in dict.fromkeys(
+                        existing_also + [str(s).strip().lower()[:64] for s in incoming_also if s]
+                    )
+                    if src and src != primary_source
+                ]
+                req_id = (
+                    str(raw.get("requisition_id") or "").strip()[:80]
+                    or (str(existing["requisition_id"]) if existing else "")
+                )
+                first_seen = (
+                    str(existing["first_seen_at"])
+                    if existing and existing["first_seen_at"]
+                    else str(raw.get("first_seen_at") or now)[:64]
+                )
+                last_seen = str(raw.get("last_seen_at") or now)[:64]
+                uncertain = int(
+                    bool(raw.get("uncertain_duplicate"))
+                    or bool(existing["uncertain_duplicate"] if existing else 0)
+                )
+                fit_json = (
+                    json.dumps(raw["fit_breakdown"], separators=(",", ":"))
+                    if isinstance(raw.get("fit_breakdown"), Mapping)
+                    else (str(existing["fit_breakdown_json"]) if existing else "{}")
+                )
+                fresh_json = (
+                    json.dumps(raw["freshness"], separators=(",", ":"))
+                    if isinstance(raw.get("freshness"), Mapping)
+                    else (str(existing["freshness_json"]) if existing else "{}")
+                )
+                connection.execute(
+                    """
+                    INSERT INTO job_provenance (
+                        url, requisition_id, primary_source, also_seen_on_json,
+                        first_seen_at, last_seen_at, uncertain_duplicate,
+                        fit_breakdown_json, freshness_json
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(url) DO UPDATE SET
+                        requisition_id = CASE
+                            WHEN excluded.requisition_id != '' THEN excluded.requisition_id
+                            ELSE job_provenance.requisition_id
+                        END,
+                        primary_source = CASE
+                            WHEN job_provenance.primary_source != '' THEN job_provenance.primary_source
+                            ELSE excluded.primary_source
+                        END,
+                        also_seen_on_json = excluded.also_seen_on_json,
+                        first_seen_at = CASE
+                            WHEN job_provenance.first_seen_at != '' THEN job_provenance.first_seen_at
+                            ELSE excluded.first_seen_at
+                        END,
+                        last_seen_at = excluded.last_seen_at,
+                        uncertain_duplicate = MAX(job_provenance.uncertain_duplicate, excluded.uncertain_duplicate),
+                        fit_breakdown_json = CASE
+                            WHEN excluded.fit_breakdown_json != '{}' THEN excluded.fit_breakdown_json
+                            ELSE job_provenance.fit_breakdown_json
+                        END,
+                        freshness_json = CASE
+                            WHEN excluded.freshness_json != '{}' THEN excluded.freshness_json
+                            ELSE job_provenance.freshness_json
+                        END
+                    """,
+                    (
+                        canonical_url,
+                        req_id,
+                        primary_source,
+                        json.dumps(merged_also, separators=(",", ":")),
+                        first_seen,
+                        last_seen,
+                        uncertain,
+                        fit_json,
+                        fresh_json,
+                    ),
+                )
+                written += 1
+            return written
+
+        return self._run(upsert, write=True)
+
+    def get_job_provenance_map(self, urls: list[str] | None = None) -> dict[str, dict[str, Any]]:
+        if data_store_kind() != LOCAL_DATA_STORE:
+            return {}
+        target_urls = [canonicalize_job_url(u) or str(u) for u in (urls or []) if u]
+
+        def load(connection: Any) -> dict[str, dict[str, Any]]:
+            try:
+                if urls is not None:
+                    if not target_urls:
+                        return {}
+                    rows = []
+                    for i in range(0, len(target_urls), 400):
+                        chunk = target_urls[i : i + 400]
+                        placeholders = ",".join("?" for _ in chunk)
+                        rows.extend(
+                            connection.execute(
+                                f"""
+                                SELECT url, requisition_id, primary_source, also_seen_on_json,
+                                       first_seen_at, last_seen_at, uncertain_duplicate,
+                                       fit_breakdown_json, freshness_json
+                                FROM job_provenance
+                                WHERE url IN ({placeholders})
+                                """,
+                                chunk,
+                            ).fetchall()
+                        )
+                else:
+                    rows = connection.execute(
+                        """
+                        SELECT url, requisition_id, primary_source, also_seen_on_json,
+                               first_seen_at, last_seen_at, uncertain_duplicate,
+                               fit_breakdown_json, freshness_json
+                        FROM job_provenance
+                        """
+                    ).fetchall()
+            except Exception:
+                return {}
+
+            result: dict[str, dict[str, Any]] = {}
+            for row in rows:
+                try:
+                    also = json.loads(row["also_seen_on_json"] or "[]")
+                except (ValueError, TypeError):
+                    also = []
+                try:
+                    fit = json.loads(row["fit_breakdown_json"] or "{}")
+                except (ValueError, TypeError):
+                    fit = {}
+                try:
+                    fresh = json.loads(row["freshness_json"] or "{}")
+                except (ValueError, TypeError):
+                    fresh = {}
+                result[str(row["url"])] = {
+                    "requisition_id": str(row["requisition_id"] or ""),
+                    "primary_source": str(row["primary_source"] or ""),
+                    "also_seen_on": also if isinstance(also, list) else [],
+                    "first_seen_at": str(row["first_seen_at"] or ""),
+                    "last_seen_at": str(row["last_seen_at"] or ""),
+                    "uncertain_duplicate": bool(row["uncertain_duplicate"]),
+                    "fit_breakdown": fit if isinstance(fit, dict) else {},
+                    "freshness": fresh if isinstance(fresh, dict) else {},
+                }
+            return result
+
+        return self._run(load)
+
 
 class PostgreSQLDiscoveryRepository:
     """Owner-scoped PostgreSQL discovery operations under forced RLS."""
@@ -1277,6 +1552,359 @@ class PostgreSQLDiscoveryRepository:
                 {"owner_user_id": self._owner_user_id},
             ).rowcount
         )
+
+    def get_cursor(self, provider_key: str) -> dict[str, Any] | None:
+        key = str(provider_key or "").strip()[:120]
+        if not key:
+            return None
+
+        def load(connection: Any) -> dict[str, Any] | None:
+            row = connection.execute(
+                text(
+                    """
+                    SELECT provider_key, last_cursor_page, last_seen_published_at, updated_at
+                    FROM careertrellis.discovery_cursors
+                    WHERE owner_user_id = :owner_user_id
+                      AND provider_key = :provider_key
+                    """
+                ),
+                {
+                    "owner_user_id": self._owner_user_id,
+                    "provider_key": key,
+                },
+            ).mappings().one_or_none()
+            if not row:
+                return None
+            updated_raw = row["updated_at"]
+            updated_dt: datetime | None = None
+            if isinstance(updated_raw, datetime):
+                updated_dt = (
+                    updated_raw
+                    if updated_raw.tzinfo is not None
+                    else updated_raw.replace(tzinfo=timezone.utc)
+                ).astimezone(timezone.utc)
+                updated_str = updated_dt.isoformat()
+            else:
+                updated_str = str(updated_raw or "")
+                if updated_str:
+                    try:
+                        parsed = datetime.fromisoformat(updated_str.replace("Z", "+00:00"))
+                        if parsed.tzinfo is None:
+                            parsed = parsed.replace(tzinfo=timezone.utc)
+                        updated_dt = parsed.astimezone(timezone.utc)
+                        updated_str = updated_dt.isoformat()
+                    except ValueError:
+                        updated_dt = None
+            if (
+                updated_dt is not None
+                and datetime.now(timezone.utc) - updated_dt > timedelta(hours=24)
+            ):
+                return {
+                    "provider_key": key,
+                    "last_cursor_page": 0,
+                    "last_seen_published_at": str(row["last_seen_published_at"] or ""),
+                    "updated_at": updated_str,
+                }
+            return {
+                "provider_key": str(row["provider_key"]),
+                "last_cursor_page": max(0, int(row["last_cursor_page"] or 0)),
+                "last_seen_published_at": str(row["last_seen_published_at"] or ""),
+                "updated_at": updated_str,
+            }
+
+        return self._run(load)
+
+    def set_cursor(
+        self,
+        provider_key: str,
+        last_cursor_page: int,
+        last_seen_published_at: str = "",
+    ) -> None:
+        key = str(provider_key or "").strip()[:120]
+        if not key:
+            return None
+        page = max(0, int(last_cursor_page))
+        last_seen = str(last_seen_published_at or "").strip()[:64]
+        now = datetime.now(timezone.utc)
+
+        def save(connection: Any) -> None:
+            connection.execute(
+                text(
+                    """
+                    INSERT INTO careertrellis.discovery_cursors (
+                        owner_user_id, provider_key, last_cursor_page,
+                        last_seen_published_at, updated_at
+                    ) VALUES (
+                        :owner_user_id, :provider_key, :last_cursor_page,
+                        :last_seen_published_at, :updated_at
+                    )
+                    ON CONFLICT (owner_user_id, provider_key) DO UPDATE SET
+                        last_cursor_page = EXCLUDED.last_cursor_page,
+                        last_seen_published_at = CASE
+                            WHEN EXCLUDED.last_seen_published_at <> ''
+                                THEN EXCLUDED.last_seen_published_at
+                            ELSE careertrellis.discovery_cursors.last_seen_published_at
+                        END,
+                        updated_at = EXCLUDED.updated_at
+                    WHERE careertrellis.discovery_cursors.owner_user_id = :owner_user_id
+                    """
+                ),
+                {
+                    "owner_user_id": self._owner_user_id,
+                    "provider_key": key,
+                    "last_cursor_page": page,
+                    "last_seen_published_at": last_seen,
+                    "updated_at": now,
+                },
+            )
+
+        self._run(save)
+
+    def upsert_job_provenance(self, records: list[dict[str, Any]] | dict[str, Any]) -> int:
+        items = [records] if isinstance(records, Mapping) else list(records or [])
+        if not items:
+            return 0
+
+        def upsert(connection: Any) -> int:
+            acquire_owner_job_catalog_lock(connection, self._owner_user_id)
+            now = datetime.now(timezone.utc).isoformat()
+            written = 0
+            for raw in items:
+                if not isinstance(raw, Mapping):
+                    continue
+                canonical_url = canonicalize_job_url(str(raw.get("url") or ""))
+                if not canonical_url:
+                    continue
+                existing = connection.execute(
+                    text(
+                        """
+                        SELECT requisition_id, primary_source, also_seen_on,
+                               first_seen_at, last_seen_at, uncertain_duplicate,
+                               fit_breakdown, freshness
+                        FROM careertrellis.job_provenance
+                        WHERE owner_user_id = :owner_user_id
+                          AND url = :url
+                        """
+                    ),
+                    {"owner_user_id": self._owner_user_id, "url": canonical_url},
+                ).mappings().one_or_none()
+
+                existing_also: list[str] = []
+                if existing and existing["also_seen_on"] is not None:
+                    raw_also = existing["also_seen_on"]
+                    if isinstance(raw_also, str):
+                        try:
+                            raw_also = json.loads(raw_also)
+                        except (ValueError, TypeError):
+                            raw_also = []
+                    if isinstance(raw_also, list):
+                        existing_also = [str(s).lower() for s in raw_also if s]
+
+                primary_source = (
+                    str(existing["primary_source"]).lower()
+                    if existing and existing["primary_source"]
+                    else str(raw.get("primary_source") or "unknown").strip().lower()[:64]
+                )
+                incoming_also = raw.get("also_seen_on")
+                if isinstance(incoming_also, str):
+                    incoming_also = [incoming_also]
+                elif not isinstance(incoming_also, list):
+                    incoming_also = []
+                merged_also = [
+                    src
+                    for src in dict.fromkeys(
+                        existing_also + [str(s).strip().lower()[:64] for s in incoming_also if s]
+                    )
+                    if src and src != primary_source
+                ]
+                req_id = (
+                    str(raw.get("requisition_id") or "").strip()[:80]
+                    or (str(existing["requisition_id"]) if existing else "")
+                )
+                first_seen = (
+                    str(existing["first_seen_at"])
+                    if existing and existing["first_seen_at"]
+                    else str(raw.get("first_seen_at") or now)[:64]
+                )
+                last_seen = str(raw.get("last_seen_at") or now)[:64]
+                uncertain = bool(raw.get("uncertain_duplicate")) or bool(
+                    existing["uncertain_duplicate"] if existing else False
+                )
+
+                raw_fit = raw.get("fit_breakdown")
+                if isinstance(raw_fit, Mapping) and len(raw_fit) > 0:
+                    fit_value: dict[str, Any] = dict(raw_fit)
+                elif existing and existing["fit_breakdown"] is not None:
+                    ex_fit = existing["fit_breakdown"]
+                    if isinstance(ex_fit, str):
+                        try:
+                            ex_fit = json.loads(ex_fit)
+                        except (ValueError, TypeError):
+                            ex_fit = {}
+                    fit_value = dict(ex_fit) if isinstance(ex_fit, Mapping) else {}
+                else:
+                    fit_value = {}
+
+                raw_fresh = raw.get("freshness")
+                if isinstance(raw_fresh, Mapping) and len(raw_fresh) > 0:
+                    fresh_value: dict[str, Any] = dict(raw_fresh)
+                elif existing and existing["freshness"] is not None:
+                    ex_fresh = existing["freshness"]
+                    if isinstance(ex_fresh, str):
+                        try:
+                            ex_fresh = json.loads(ex_fresh)
+                        except (ValueError, TypeError):
+                            ex_fresh = {}
+                    fresh_value = dict(ex_fresh) if isinstance(ex_fresh, Mapping) else {}
+                else:
+                    fresh_value = {}
+
+                connection.execute(
+                    text(
+                        """
+                        INSERT INTO careertrellis.job_provenance (
+                            owner_user_id, url, requisition_id, primary_source,
+                            also_seen_on, first_seen_at, last_seen_at,
+                            uncertain_duplicate, fit_breakdown, freshness
+                        ) VALUES (
+                            :owner_user_id, :url, :requisition_id, :primary_source,
+                            CAST(:also_seen_on AS jsonb), :first_seen_at, :last_seen_at,
+                            :uncertain_duplicate, CAST(:fit_breakdown AS jsonb),
+                            CAST(:freshness AS jsonb)
+                        )
+                        ON CONFLICT (owner_user_id, url) DO UPDATE SET
+                            requisition_id = CASE
+                                WHEN EXCLUDED.requisition_id <> '' THEN EXCLUDED.requisition_id
+                                ELSE careertrellis.job_provenance.requisition_id
+                            END,
+                            primary_source = CASE
+                                WHEN careertrellis.job_provenance.primary_source <> ''
+                                    THEN careertrellis.job_provenance.primary_source
+                                ELSE EXCLUDED.primary_source
+                            END,
+                            also_seen_on = EXCLUDED.also_seen_on,
+                            first_seen_at = CASE
+                                WHEN careertrellis.job_provenance.first_seen_at <> ''
+                                    THEN careertrellis.job_provenance.first_seen_at
+                                ELSE EXCLUDED.first_seen_at
+                            END,
+                            last_seen_at = EXCLUDED.last_seen_at,
+                            uncertain_duplicate = (
+                                careertrellis.job_provenance.uncertain_duplicate
+                                OR EXCLUDED.uncertain_duplicate
+                            ),
+                            fit_breakdown = CASE
+                                WHEN EXCLUDED.fit_breakdown <> '{}'::jsonb
+                                    THEN EXCLUDED.fit_breakdown
+                                ELSE careertrellis.job_provenance.fit_breakdown
+                            END,
+                            freshness = CASE
+                                WHEN EXCLUDED.freshness <> '{}'::jsonb
+                                    THEN EXCLUDED.freshness
+                                ELSE careertrellis.job_provenance.freshness
+                            END
+                        WHERE careertrellis.job_provenance.owner_user_id = :owner_user_id
+                        """
+                    ),
+                    {
+                        "owner_user_id": self._owner_user_id,
+                        "url": canonical_url,
+                        "requisition_id": req_id,
+                        "primary_source": primary_source,
+                        "also_seen_on": json.dumps(merged_also, separators=(",", ":")),
+                        "first_seen_at": first_seen,
+                        "last_seen_at": last_seen,
+                        "uncertain_duplicate": uncertain,
+                        "fit_breakdown": json.dumps(fit_value, separators=(",", ":")),
+                        "freshness": json.dumps(fresh_value, separators=(",", ":")),
+                    },
+                )
+                written += 1
+            return written
+
+        return self._run(upsert)
+
+    def get_job_provenance_map(self, urls: list[str] | None = None) -> dict[str, dict[str, Any]]:
+        def load(connection: Any) -> dict[str, dict[str, Any]]:
+            if urls is not None:
+                target_urls = list(
+                    dict.fromkeys(canonicalize_job_url(str(u)) or str(u) for u in (urls or []) if u)
+                )
+                if not target_urls:
+                    return {}
+                rows: list[Any] = []
+                for i in range(0, len(target_urls), 400):
+                    chunk = target_urls[i : i + 400]
+                    rows.extend(
+                        connection.execute(
+                            text(
+                                """
+                                SELECT url, requisition_id, primary_source, also_seen_on,
+                                       first_seen_at, last_seen_at, uncertain_duplicate,
+                                       fit_breakdown, freshness
+                                FROM careertrellis.job_provenance
+                                WHERE owner_user_id = :owner_user_id
+                                  AND url = ANY(CAST(:urls AS text[]))
+                                """
+                            ),
+                            {"owner_user_id": self._owner_user_id, "urls": chunk},
+                        ).mappings().all()
+                    )
+            else:
+                rows = list(
+                    connection.execute(
+                        text(
+                            """
+                            SELECT url, requisition_id, primary_source, also_seen_on,
+                                   first_seen_at, last_seen_at, uncertain_duplicate,
+                                   fit_breakdown, freshness
+                            FROM careertrellis.job_provenance
+                            WHERE owner_user_id = :owner_user_id
+                            """
+                        ),
+                        {"owner_user_id": self._owner_user_id},
+                    ).mappings().all()
+                )
+
+            result: dict[str, dict[str, Any]] = {}
+            for row in rows:
+                raw_also = row["also_seen_on"]
+                if isinstance(raw_also, str):
+                    try:
+                        raw_also = json.loads(raw_also)
+                    except (ValueError, TypeError):
+                        raw_also = []
+                also = list(raw_also) if isinstance(raw_also, list) else []
+
+                raw_fit = row["fit_breakdown"]
+                if isinstance(raw_fit, str):
+                    try:
+                        raw_fit = json.loads(raw_fit)
+                    except (ValueError, TypeError):
+                        raw_fit = {}
+                fit = dict(raw_fit) if isinstance(raw_fit, Mapping) else {}
+
+                raw_fresh = row["freshness"]
+                if isinstance(raw_fresh, str):
+                    try:
+                        raw_fresh = json.loads(raw_fresh)
+                    except (ValueError, TypeError):
+                        raw_fresh = {}
+                fresh = dict(raw_fresh) if isinstance(raw_fresh, Mapping) else {}
+
+                result[str(row["url"])] = {
+                    "requisition_id": str(row["requisition_id"] or ""),
+                    "primary_source": str(row["primary_source"] or ""),
+                    "also_seen_on": also,
+                    "first_seen_at": str(row["first_seen_at"] or ""),
+                    "last_seen_at": str(row["last_seen_at"] or ""),
+                    "uncertain_duplicate": bool(row["uncertain_duplicate"]),
+                    "fit_breakdown": fit,
+                    "freshness": fresh,
+                }
+            return result
+
+        return self._run(load)
 
 
 def runtime_discovery_repository(

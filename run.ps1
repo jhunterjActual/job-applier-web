@@ -134,14 +134,18 @@ Start-Job -ArgumentList $Port -ScriptBlock {
         Start-Sleep -Seconds 1
         try {
             $version = Invoke-RestMethod "http://127.0.0.1:$Port/api/version" -TimeoutSec 1
-            if ($version.build -eq "20261026.97") {
-                Start-Process "http://127.0.0.1:$Port/?build=20261026.97"
+            if ($version.build -eq "20261026.98") {
+                Start-Process "http://127.0.0.1:$Port/?build=20261026.98"
                 return
             }
         } catch { }
     }
     Write-Host "The backend did not become ready; the dashboard was not opened." -ForegroundColor Red
 } | Out-Null
+
+if (-not $env:CAREERTRELLIS_DISCOVERY_MODE) {
+    $env:CAREERTRELLIS_DISCOVERY_MODE = "expanded"
+}
 
 Write-Host "Launching FastAPI Backend..." -ForegroundColor Yellow
 Write-Host "Access the Dashboard at http://127.0.0.1:$Port/" -ForegroundColor Green

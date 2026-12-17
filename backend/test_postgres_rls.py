@@ -78,6 +78,7 @@ from account_erasure_repository import (
 )
 from job_suppressions import job_url_fingerprint
 from maps_providers import HeadquartersResult
+from searcher import canonicalize_job_url
 
 from postgres_database import (
     PostgreSQLConfigurationError,
@@ -4224,3 +4225,344 @@ class PostgreSQLTenantIsolationTests(unittest.TestCase):
                 keyring=object_keyring,
             )
         backend_get.assert_not_called()
+
+    def test_discovery_cursors_are_owner_isolated_role_scoped_bounded_and_cascaded(self) -> None:
+        runtime_one = PostgreSQLDiscoveryRepository(self.user_one, engine=self.runtime_engine)
+        worker_one = PostgreSQLDiscoveryRepository(self.user_one, engine=self.worker_engine)
+        runtime_two = PostgreSQLDiscoveryRepository(self.user_two, engine=self.runtime_engine)
+        worker_two = PostgreSQLDiscoveryRepository(self.user_two, engine=self.worker_engine)
+
+        # Empty or whitespace provider keys are ignored.
+        runtime_one.set_cursor("", 3, "2026-10-20T00:00:00Z")
+        runtime_one.set_cursor("   ", 4, "2026-10-20T00:00:00Z")
+        self.assertIsNone(runtime_one.get_cursor(""))
+        self.assertIsNone(runtime_one.get_cursor("   "))
+
+        # Both runtime and worker roles can read/write owner-scoped cursors; owners are isolated.
+        runtime_one.set_cursor("themuse", 2, "2026-10-20T12:00:00Z")
+        self.assertIsNone(runtime_two.get_cursor("themuse"))
+        worker_two.set_cursor("themuse", 5, "2026-10-21T08:00:00Z")
+
+        cursor_one = worker_one.get_cursor("themuse")
+        cursor_two = runtime_two.get_cursor("themuse")
+        self.assertIsNotNone(cursor_one)
+        self.assertIsNotNone(cursor_two)
+        self.assertEqual(2, cursor_one["last_cursor_page"])
+        self.assertEqual("2026-10-20T12:00:00Z", cursor_one["last_seen_published_at"])
+        self.assertIsInstance(cursor_one["updated_at"], str)
+        datetime.fromisoformat(cursor_one["updated_at"].replace("Z", "+00:00"))
+        self.assertEqual(5, cursor_two["last_cursor_page"])
+        self.assertEqual("2026-10-21T08:00:00Z", cursor_two["last_seen_published_at"])
+
+        # Preserves non-empty last_seen_published_at when subsequent update passes "",
+        # clamps negative last_cursor_page to 0, and bounds provider_key[:120] and last_seen[:64].
+        worker_one.set_cursor("themuse", -5, "")
+        clamped = runtime_one.get_cursor("themuse")
+        self.assertEqual(0, clamped["last_cursor_page"])
+        self.assertEqual("2026-10-20T12:00:00Z", clamped["last_seen_published_at"])
+
+        long_key = "k" * 150
+        long_seen = "s" * 90
+        runtime_one.set_cursor(f"  {long_key}  ", 4, f"  {long_seen}  ")
+        bounded = runtime_one.get_cursor(long_key)
+        self.assertIsNotNone(bounded)
+        self.assertEqual("k" * 120, bounded["provider_key"])
+        self.assertEqual("s" * 64, bounded["last_seen_published_at"])
+
+        # Missing tenant context returns no rows.
+        with self.runtime_engine.begin() as connection:
+            self.assertEqual(
+                [],
+                connection.execute(
+                    text("SELECT provider_key FROM careertrellis.discovery_cursors")
+                ).all(),
+            )
+
+        # Erasure worker is denied SELECT/INSERT/UPDATE/DELETE.
+        with self.admin_engine.connect() as connection:
+            for privilege in ("SELECT", "INSERT", "UPDATE", "DELETE"):
+                with self.subTest(privilege=privilege):
+                    self.assertFalse(
+                        connection.scalar(
+                            text(
+                                "SELECT has_table_privilege("
+                                ":role, 'careertrellis.discovery_cursors', :privilege)"
+                            ),
+                            {"role": ERASURE_WORKER_ROLE, "privilege": privilege},
+                        )
+                    )
+        with self.assertRaises(DBAPIError):
+            with tenant_transaction(self.erasure_worker_engine, self.user_one) as connection:
+                connection.execute(
+                    text("SELECT provider_key FROM careertrellis.discovery_cursors")
+                ).all()
+
+        # Cursors older than 24 hours reset last_cursor_page to 0 while keeping last_seen_published_at.
+        runtime_one.set_cursor("themuse", 7, "2026-10-22T09:30:00Z")
+        with self.admin_engine.begin() as connection:
+            connection.execute(
+                text(
+                    "UPDATE careertrellis.discovery_cursors "
+                    "SET updated_at = CURRENT_TIMESTAMP - INTERVAL '25 hours' "
+                    "WHERE owner_user_id = :owner AND provider_key = 'themuse'"
+                ),
+                {"owner": self.user_one},
+            )
+        expired = runtime_one.get_cursor("themuse")
+        self.assertIsNotNone(expired)
+        self.assertEqual(0, expired["last_cursor_page"])
+        self.assertEqual("2026-10-22T09:30:00Z", expired["last_seen_published_at"])
+        self.assertIsInstance(expired["updated_at"], str)
+        datetime.fromisoformat(expired["updated_at"].replace("Z", "+00:00"))
+
+        # Account erasure ON DELETE CASCADE removes user_one rows and preserves user_two rows.
+        PostgreSQLAccountErasureRepository(
+            self.user_one, engine=self.runtime_engine
+        ).request_erasure()
+        claim = claim_next_account_erasure(
+            str(uuid4()), engine=self.erasure_worker_engine, lease_seconds=300
+        )
+        self.assertIsNotNone(claim)
+        self.assertTrue(
+            PostgreSQLAccountErasureWorkerRepository(
+                engine=self.erasure_worker_engine
+            ).finalize(claim)
+        )
+        with self.admin_engine.connect() as connection:
+            self.assertEqual(
+                0,
+                connection.scalar(
+                    text(
+                        "SELECT count(*) FROM careertrellis.discovery_cursors "
+                        "WHERE owner_user_id = :owner"
+                    ),
+                    {"owner": self.user_one},
+                ),
+            )
+            self.assertEqual(
+                1,
+                connection.scalar(
+                    text(
+                        "SELECT count(*) FROM careertrellis.discovery_cursors "
+                        "WHERE owner_user_id = :owner"
+                    ),
+                    {"owner": self.user_two},
+                ),
+            )
+
+    def test_job_provenance_is_owner_isolated_canonical_cumulative_concurrent_and_cascaded(self) -> None:
+        runtime_one = PostgreSQLDiscoveryRepository(self.user_one, engine=self.runtime_engine)
+        worker_one = PostgreSQLDiscoveryRepository(self.user_one, engine=self.worker_engine)
+        runtime_two = PostgreSQLDiscoveryRepository(self.user_two, engine=self.runtime_engine)
+
+        raw_url = "https://boards.greenhouse.io/acme/jobs/123/?utm_source=digest"
+        canonical_url = canonicalize_job_url(raw_url)
+        self.assertEqual("https://boards.greenhouse.io/acme/jobs/123", canonical_url)
+
+        self.assertEqual({}, runtime_one.get_job_provenance_map([]))
+
+        written = runtime_one.upsert_job_provenance(
+            {
+                "url": raw_url,
+                "requisition_id": "REQ-123",
+                "primary_source": "Greenhouse",
+                "also_seen_on": "Adzuna",
+                "first_seen_at": "2026-10-01T00:00:00Z",
+                "last_seen_at": "2026-10-01T01:00:00Z",
+                "uncertain_duplicate": False,
+                "fit_breakdown": {"deterministic_score": 82, "score_source": "deterministic_only"},
+                "freshness": {"label": "Recent (<7d)", "age_days": 2},
+            }
+        )
+        self.assertEqual(1, written)
+
+        # Owner isolation for the same canonical URL.
+        self.assertEqual({}, runtime_two.get_job_provenance_map([canonical_url]))
+        self.assertEqual({}, runtime_two.get_job_provenance_map(None))
+        self.assertEqual(
+            1,
+            runtime_two.upsert_job_provenance(
+                {
+                    "url": canonical_url,
+                    "primary_source": "lever",
+                    "also_seen_on": ["remotive"],
+                    "fit_breakdown": {"deterministic_score": 41},
+                    "freshness": {"label": "Older"},
+                }
+            ),
+        )
+
+        # Missing tenant context returns no rows.
+        with self.runtime_engine.begin() as connection:
+            self.assertEqual(
+                [],
+                connection.execute(
+                    text("SELECT url FROM careertrellis.job_provenance")
+                ).all(),
+            )
+
+        # Erasure worker is denied SELECT/INSERT/UPDATE/DELETE.
+        with self.admin_engine.connect() as connection:
+            for privilege in ("SELECT", "INSERT", "UPDATE", "DELETE"):
+                with self.subTest(privilege=privilege):
+                    self.assertFalse(
+                        connection.scalar(
+                            text(
+                                "SELECT has_table_privilege("
+                                ":role, 'careertrellis.job_provenance', :privilege)"
+                            ),
+                            {"role": ERASURE_WORKER_ROLE, "privilege": privilege},
+                        )
+                    )
+        with self.assertRaises(DBAPIError):
+            with tenant_transaction(self.erasure_worker_engine, self.user_one) as connection:
+                connection.execute(
+                    text("SELECT url FROM careertrellis.job_provenance")
+                ).all()
+
+        # Worker upsert preserves initial primary_source/first_seen_at, preserves requisition_id
+        # on empty/whitespace, merges also_seen_on (str/list, lowercase, ordered, excluding primary),
+        # OR-latches uncertain_duplicate, and preserves fit_breakdown/freshness when {} or omitted.
+        self.assertEqual(
+            1,
+            worker_one.upsert_job_provenance(
+                {
+                    "url": canonical_url + "/",
+                    "requisition_id": "   ",
+                    "primary_source": "themuse",
+                    "also_seen_on": ["  GREENHOUSE ", "TheMuse", "adzuna", "SerpAPI"],
+                    "first_seen_at": "2026-10-10T00:00:00Z",
+                    "last_seen_at": "2026-10-02T00:00:00Z",
+                    "uncertain_duplicate": True,
+                    "fit_breakdown": {},
+                }
+            ),
+        )
+        # Subsequent update omits uncertain_duplicate (or passes False) and omits/empties fit/freshness.
+        self.assertEqual(
+            1,
+            runtime_one.upsert_job_provenance(
+                {
+                    "url": canonical_url,
+                    "also_seen_on": "usajobs",
+                    "uncertain_duplicate": False,
+                    "freshness": {},
+                }
+            ),
+        )
+        loaded_one = runtime_one.get_job_provenance_map([raw_url])[canonical_url]
+        self.assertEqual("REQ-123", loaded_one["requisition_id"])
+        self.assertEqual("greenhouse", loaded_one["primary_source"])
+        self.assertEqual(["adzuna", "themuse", "serpapi", "usajobs"], loaded_one["also_seen_on"])
+        self.assertEqual("2026-10-01T00:00:00Z", loaded_one["first_seen_at"])
+        self.assertTrue(loaded_one["uncertain_duplicate"])
+        self.assertEqual(
+            {"deterministic_score": 82, "score_source": "deterministic_only"},
+            loaded_one["fit_breakdown"],
+        )
+        self.assertEqual({"label": "Recent (<7d)", "age_days": 2}, loaded_one["freshness"])
+
+        # Non-empty fit_breakdown and freshness replace existing values, and within-batch
+        # duplicate URLs accumulate and count every valid record in written.
+        batch_url = "https://jobs.lever.co/acme/batch-1"
+        batch_written = runtime_one.upsert_job_provenance(
+            [
+                {
+                    "url": batch_url,
+                    "primary_source": "lever",
+                    "also_seen_on": ["adzuna"],
+                    "uncertain_duplicate": False,
+                    "fit_breakdown": {"deterministic_score": 55},
+                    "freshness": {"label": "Fresh"},
+                },
+                {
+                    "url": batch_url + "?lever-source=feed",
+                    "primary_source": "ziprecruiter",
+                    "also_seen_on": ["remotive", "ADZUNA"],
+                    "uncertain_duplicate": True,
+                    "fit_breakdown": {"deterministic_score": 91},
+                    "freshness": {"label": "Today"},
+                },
+            ]
+        )
+        self.assertEqual(2, batch_written)
+        batch_loaded = runtime_one.get_job_provenance_map(None)
+        self.assertEqual({canonical_url, batch_url}, set(batch_loaded))
+        self.assertEqual("lever", batch_loaded[batch_url]["primary_source"])
+        self.assertEqual(["adzuna", "remotive"], batch_loaded[batch_url]["also_seen_on"])
+        self.assertTrue(batch_loaded[batch_url]["uncertain_duplicate"])
+        self.assertEqual({"deterministic_score": 91}, batch_loaded[batch_url]["fit_breakdown"])
+        self.assertEqual({"label": "Today"}, batch_loaded[batch_url]["freshness"])
+
+        # > 400 URLs exercises chunked ANY(CAST(:urls AS text[])) lookup.
+        many_urls = [f"https://jobs.example.test/posting/{index}" for index in range(405)]
+        many_urls.append(canonical_url)
+        chunked = runtime_one.get_job_provenance_map(many_urls)
+        self.assertEqual([canonical_url], list(chunked.keys()))
+
+        # Concurrent upsert_job_provenance for the same (owner, url) preserves both also_seen_on sources.
+        concurrent_url = "https://boards.greenhouse.io/acme/jobs/concurrent-99"
+        runtime_one.upsert_job_provenance(
+            {
+                "url": concurrent_url,
+                "primary_source": "greenhouse",
+                "also_seen_on": [],
+            }
+        )
+        barrier = Barrier(2)
+
+        def concurrent_upsert(extra_source: str) -> int:
+            barrier.wait(timeout=5)
+            return worker_one.upsert_job_provenance(
+                {
+                    "url": concurrent_url,
+                    "primary_source": "greenhouse",
+                    "also_seen_on": [extra_source],
+                }
+            )
+
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            counts = list(executor.map(concurrent_upsert, ("adzuna", "serpapi")))
+        self.assertEqual([1, 1], counts)
+        concurrent_loaded = runtime_one.get_job_provenance_map([concurrent_url])[concurrent_url]
+        self.assertEqual({"adzuna", "serpapi"}, set(concurrent_loaded["also_seen_on"]))
+
+        # Owner 2's row remains untouched.
+        loaded_two = runtime_two.get_job_provenance_map([canonical_url])[canonical_url]
+        self.assertEqual("lever", loaded_two["primary_source"])
+        self.assertEqual(["remotive"], loaded_two["also_seen_on"])
+
+        # Account erasure ON DELETE CASCADE removes user_one rows and preserves user_two rows.
+        PostgreSQLAccountErasureRepository(
+            self.user_one, engine=self.runtime_engine
+        ).request_erasure()
+        claim = claim_next_account_erasure(
+            str(uuid4()), engine=self.erasure_worker_engine, lease_seconds=300
+        )
+        self.assertIsNotNone(claim)
+        self.assertTrue(
+            PostgreSQLAccountErasureWorkerRepository(
+                engine=self.erasure_worker_engine
+            ).finalize(claim)
+        )
+        with self.admin_engine.connect() as connection:
+            self.assertEqual(
+                0,
+                connection.scalar(
+                    text(
+                        "SELECT count(*) FROM careertrellis.job_provenance "
+                        "WHERE owner_user_id = :owner"
+                    ),
+                    {"owner": self.user_one},
+                ),
+            )
+            self.assertEqual(
+                1,
+                connection.scalar(
+                    text(
+                        "SELECT count(*) FROM careertrellis.job_provenance "
+                        "WHERE owner_user_id = :owner"
+                    ),
+                    {"owner": self.user_two},
+                ),
+            )

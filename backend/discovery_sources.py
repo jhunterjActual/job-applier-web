@@ -374,13 +374,13 @@ def feed_candidate(provider, board, row):
             "employment_type": employment}
 
 
-def matches(row, keywords, locations):
+def matches(row, keywords, locations, *, expand_metro: bool = False):
     from candidate_filters import role_matches, location_matches
-    return role_matches(row['title'], keywords) and location_matches(row, locations)
+    return role_matches(row['title'], keywords) and location_matches(row, locations, expand_metro=expand_metro)
 
 
 def collect(keywords, locations, health, check_cancelled, *, api_key=None, reserve=None, feeds_only=False,
-            managed_successes=None):
+            managed_successes=None, expand_metro: bool = False):
     # Imported at call time to preserve the existing URL-validation boundary.
     from searcher import canonicalize_job_url, is_specific_job_url, provider_for_url
 
@@ -475,7 +475,7 @@ def collect(keywords, locations, health, check_cancelled, *, api_key=None, reser
                         record(provider, 'coverage_queries_with_total')
                         record(provider, 'coverage_advertised_rows', total)
                 rows = [feed_candidate(provider, board, row) for row in page]
-                from candidate_filters import role_matches, needs_location_details
+                from candidate_filters import location_matches, role_matches, needs_location_details
                 for row in rows:
                     if not row:
                         record(provider, 'coverage_unlisted_rows')
@@ -483,10 +483,10 @@ def collect(keywords, locations, health, check_cancelled, *, api_key=None, reser
                         record(provider, 'coverage_role_excluded')
                         from search_review import record_rejection
                         record_rejection(health.get(provider), row['title'], 'query_mismatch', 'discovery')
-                    elif matches(row, keywords, locations):
+                    elif location_matches(row, locations, expand_metro=expand_metro):
                         record(provider, 'coverage_metadata_matches')
                         state['selected'].append(row)
-                    elif needs_location_details(row, locations):
+                    elif needs_location_details(row, locations, expand_metro=expand_metro):
                         record(provider, 'coverage_location_unknown')
                         # Unknown metadata cannot consume every detail slot.
                         if len(state['unknown']) < 2:

@@ -56,7 +56,9 @@ class ConfigurationTests(unittest.TestCase):
 class LifecycleTests(unittest.IsolatedAsyncioTestCase):
     async def test_preflight_requires_schema_binding_and_active_v2_policy(self):
         for observations in ((True, '20261005_0023', 'b', True),
+                             (True, '20261026_0024', 'b', True),
                              (True, '20260907_0014', 'b', True),
+                             (True, '20261006_0024', 'b', True),
                              (True, '20261005_0023', 'other', True),
                              (True, '20261005_0023', 'b', False)):
             with self.subTest(observations=observations):
@@ -68,7 +70,10 @@ class LifecycleTests(unittest.IsolatedAsyncioTestCase):
                     sync_engine=SimpleNamespace(hide_parameters=True,
                         logger=SimpleNamespace(isEnabledFor=lambda level: False)),
                     begin=Mock(return_value=context))
-                if observations == (True, '20261005_0023', 'b', True):
+                if observations in (
+                    (True, '20261005_0023', 'b', True),
+                    (True, '20261026_0024', 'b', True),
+                ):
                     await runtime.preflight(engine, 'b')
                 else:
                     with self.assertRaises(runtime.RecoveryProofUncertain):

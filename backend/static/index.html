@@ -528,11 +528,17 @@
                                 <small id="search-keywords-help" data-i18n="search.keywords.help">Search job titles by default. Enter a role, such as Software Engineer; terms found only in descriptions or other fields may not match.</small>
                                 <label><input type="checkbox" id="s-title-alternatives"> Use title alternatives</label>
                                 <small>When enabled, separate up to three titles with semicolons (120 characters each). More titles may use more requests within existing caps. Existing saved searches keep their original interpretation.</small>
+                                <label class="search-option-toggle" for="s-search-scope"><input type="checkbox" id="s-search-scope"> <span data-i18n="search.scope.duties">Include job duties/descriptions</span></label>
                                 <small id="search-title-plan" role="status" aria-live="polite">Leave blank to use resume-suggested titles.</small>
                             </div>
                             <div class="form-group">
                                 <label for="s-location" data-i18n="search.location">Location (Optional)</label>
                                 <input type="text" id="s-location" placeholder="e.g. San Francisco, CA; New York, NY; Remote (separated by semicolons)" data-i18n-placeholder="search.location.placeholder">
+                                <div class="search-option-toggles">
+                                    <label class="search-option-toggle" for="s-expand-metro"><input type="checkbox" id="s-expand-metro"> <span data-i18n="search.expand_metro">Expand metro area</span></label>
+                                    <label class="search-option-toggle" for="s-remote-only"><input type="checkbox" id="s-remote-only"> <span data-i18n="search.remote_only">Remote only</span></label>
+                                </div>
+                                <small class="form-help" data-i18n="search.location.help">Metro expansion includes nearby commuting cities (shown in the preview below).</small>
                             </div>
                             <div class="form-actions align-end">
                                 <button type="submit" class="btn btn-primary btn-block" id="search-jobs-btn">
@@ -554,6 +560,11 @@
                 </div>
 
                 <div class="source-diagnostics-toolbar">
+                    <button type="button" class="btn btn-secondary btn-sm" id="open-source-coverage-btn">
+                        <i class="fa-solid fa-layer-group" aria-hidden="true"></i>
+                        <span data-i18n="search.source_coverage">Source Coverage</span>
+                        <span class="cleanup-count-badge" id="source-coverage-summary-badge" hidden>0 active</span>
+                    </button>
                     <button type="button" class="btn btn-secondary btn-sm" id="open-source-diagnostics-btn">
                         <i class="fa-solid fa-clock-rotate-left" aria-hidden="true"></i>
                         Source diagnostics
@@ -562,6 +573,7 @@
                 </div>
                 <div class="provider-alerts" id="saved-search-alerts" hidden></div>
                 <div class="provider-alerts" id="provider-alerts" role="status" aria-live="polite" aria-atomic="true" hidden></div>
+                <section class="zero-result-recovery" id="zero-result-recovery" aria-label="Search recovery options" hidden></section>
 
                 <!-- Job Match Results Table -->
                 <div class="card">
@@ -599,6 +611,7 @@
                         <label>Sort by
                             <select id="job-sort-order">
                                 <option value="score_desc">Best match</option>
+                                <option value="freshness">Newest posted</option>
                                 <option value="newest">Newest found</option>
                                 <option value="company">Company</option>
                             </select>
@@ -964,6 +977,97 @@
                     </div>
                 </div>
             </form>
+        </div>
+    </div>
+
+    <!-- Source Coverage & Optional Search Credentials -->
+    <div class="modal" id="source-coverage-modal" role="dialog" aria-modal="true" aria-labelledby="source-coverage-title" aria-hidden="true" inert>
+        <div class="modal-content source-coverage-modal-content">
+            <div class="modal-header">
+                <div>
+                    <h2 id="source-coverage-title">Source Coverage &amp; Optional Credentials</h2>
+                    <p class="text-muted">Built-in free ATS and public feeds run automatically. Optional keys widen federal, aggregator, and ATS web discovery.</p>
+                </div>
+                <button type="button" class="close-modal-btn" id="close-source-coverage-modal" aria-label="Close source coverage"><i class="fa-solid fa-xmark" aria-hidden="true"></i></button>
+            </div>
+            <div class="modal-body">
+                <section aria-labelledby="source-coverage-status-heading">
+                    <h3 id="source-coverage-status-heading" class="source-coverage-section-title">Configured Job Sources</h3>
+                    <p class="text-muted" id="source-coverage-loading">Loading source status...</p>
+                    <div class="source-coverage-grid" id="source-coverage-status-list"></div>
+                </section>
+                <hr class="profile-form-divider">
+                <form id="search-provider-secrets-form" class="form-grid provider-secrets-form" autocomplete="off" aria-labelledby="search-secrets-heading">
+                    <div class="form-group full-width provider-secrets-heading">
+                        <h3 id="search-secrets-heading">Optional Search Source Credentials</h3>
+                        <p class="form-help">Credentials are stored privately outside your exported profile and are never sent back to your browser after saving. Leave any field blank to keep an existing saved value.</p>
+                    </div>
+                    <div class="form-group">
+                        <label for="sc-usajobs-api-key">USAJOBS API Key</label>
+                        <input type="password" id="sc-usajobs-api-key" name="usajobs_api_key" maxlength="512" autocomplete="new-password" autocapitalize="off" autocorrect="off" spellcheck="false" data-1p-ignore data-bwignore="true" data-lpignore="true" placeholder="Enter USAJOBS_API_KEY">
+                        <span class="secret-key-status checking" id="sc-usajobs-status" role="status" aria-live="polite">Checking…</span>
+                    </div>
+                    <div class="form-group">
+                        <label for="sc-usajobs-user-agent">USAJOBS Contact Email (User-Agent)</label>
+                        <input type="text" id="sc-usajobs-user-agent" name="usajobs_user_agent" maxlength="256" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" placeholder="you@example.com (USAJOBS_USER_AGENT)">
+                        <small class="form-help">Required by data.usajobs.gov alongside your API key.</small>
+                    </div>
+                    <div class="form-group">
+                        <label for="sc-adzuna-app-id">Adzuna App ID</label>
+                        <input type="text" id="sc-adzuna-app-id" name="adzuna_app_id" maxlength="256" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" placeholder="Enter ADZUNA_APP_ID">
+                        <span class="secret-key-status checking" id="sc-adzuna-status" role="status" aria-live="polite">Checking…</span>
+                    </div>
+                    <div class="form-group">
+                        <label for="sc-adzuna-app-key">Adzuna App Key</label>
+                        <input type="password" id="sc-adzuna-app-key" name="adzuna_app_key" maxlength="512" autocomplete="new-password" autocapitalize="off" autocorrect="off" spellcheck="false" data-1p-ignore data-bwignore="true" data-lpignore="true" placeholder="Enter ADZUNA_APP_KEY">
+                    </div>
+                    <div class="form-group">
+                        <label for="sc-serpapi-api-key">SerpAPI Key (Google Jobs)</label>
+                        <input type="password" id="sc-serpapi-api-key" name="serpapi_api_key" maxlength="512" autocomplete="new-password" autocapitalize="off" autocorrect="off" spellcheck="false" data-1p-ignore data-bwignore="true" data-lpignore="true" placeholder="Enter SERPAPI_API_KEY">
+                        <span class="secret-key-status checking" id="sc-serpapi-status" role="status" aria-live="polite">Checking…</span>
+                    </div>
+                    <div class="form-group">
+                        <label for="sc-brave-api-key">Brave Search API Key</label>
+                        <input type="password" id="sc-brave-api-key" name="brave_search_api_key" maxlength="512" autocomplete="new-password" autocapitalize="off" autocorrect="off" spellcheck="false" data-1p-ignore data-bwignore="true" data-lpignore="true" placeholder="Enter BRAVE_SEARCH_API_KEY">
+                        <span class="secret-key-status checking" id="sc-brave-status" role="status" aria-live="polite">Checking…</span>
+                    </div>
+                    <div class="form-group full-width">
+                        <label for="sc-themuse-api-key">The Muse API Key (Optional)</label>
+                        <input type="password" id="sc-themuse-api-key" name="themuse_api_key" maxlength="512" autocomplete="new-password" autocapitalize="off" autocorrect="off" spellcheck="false" data-1p-ignore data-bwignore="true" data-lpignore="true" placeholder="Enter THEMUSE_API_KEY (optional; raises rate limit)">
+                        <span class="secret-key-status checking" id="sc-themuse-status" role="status" aria-live="polite">Optional</span>
+                    </div>
+                    <div class="form-actions full-width provider-secret-actions">
+                        <button type="submit" class="btn btn-primary" id="save-search-secrets-btn" disabled>
+                            <i class="fa-solid fa-key" aria-hidden="true"></i> Save Search Credentials
+                        </button>
+                        <p class="form-help provider-secret-save-status" id="search-secrets-save-status" role="status" aria-live="polite">Enter a credential only when adding or replacing a source key.</p>
+                    </div>
+                </form>
+            </div>
+            <div class="modal-footer">
+                <div class="modal-actions">
+                    <button type="button" class="btn btn-secondary" id="close-source-coverage-modal-btn">Close</button>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <!-- Job Match & Posting Details Modal -->
+    <div class="modal" id="job-match-details-modal" role="dialog" aria-modal="true" aria-labelledby="job-match-details-title" aria-hidden="true" inert>
+        <div class="modal-content job-match-details-modal-content">
+            <div class="modal-header">
+                <div>
+                    <h2 id="job-match-details-title">Match &amp; Posting Details</h2>
+                    <p class="text-muted" id="job-match-details-subtitle"></p>
+                </div>
+                <button type="button" class="close-modal-btn" id="close-job-match-details-modal" aria-label="Close match details"><i class="fa-solid fa-xmark" aria-hidden="true"></i></button>
+            </div>
+            <div class="modal-body" id="job-match-details-body"></div>
+            <div class="modal-footer">
+                <div class="modal-actions">
+                    <button type="button" class="btn btn-secondary" id="close-job-match-details-modal-btn">Close</button>
+                </div>
+            </div>
         </div>
     </div>
 

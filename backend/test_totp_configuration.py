@@ -17,16 +17,17 @@ class ConfigurationTests(unittest.TestCase):
                   protected.PREFIX+'TOTP_KEY': Fernet.generate_key().decode(),
                   protected.PREFIX+'REMOVAL_ENABLED': '1',
                   protected.PREFIX+'RECOVERY_ENABLED': '1'}
-        self.assertTrue(protected.validate(values, existing, activation_schema='20261005_0023'))
+        for valid_schema in ('20261005_0023', '20261026_0024'):
+            self.assertTrue(protected.validate(values, existing, activation_schema=valid_schema))
+            for change in ({protected.PREFIX+'TOTP_ENABLED': '0'},
+                           {protected.PREFIX+'TOTP_KEY': existing[0]},
+                           {protected.PREFIX+'RECOVERY_ENABLED': 'true'}):
+                with self.assertRaises(ValueError):
+                    protected.validate({**values, **change}, existing, activation_schema=valid_schema)
+            self.assertFalse(protected.validate({}, existing, activation_schema=valid_schema))
         for schema in (None, '20260915_0016', '20260929_0021', '20261005_0022', '20261006_0024'):
             with self.assertRaises(ValueError):
                 protected.validate(values, existing, activation_schema=schema)
-        for change in ({protected.PREFIX+'TOTP_ENABLED': '0'},
-                       {protected.PREFIX+'TOTP_KEY': existing[0]},
-                       {protected.PREFIX+'RECOVERY_ENABLED': 'true'}):
-            with self.assertRaises(ValueError):
-                protected.validate({**values, **change}, existing, activation_schema='20261005_0023')
-        self.assertFalse(protected.validate({}, existing, activation_schema='20261005_0023'))
         legacy = {protected.PREFIX+'TOTP_ENABLED': '1', protected.PREFIX+'TOTP_KEY': values[protected.PREFIX+'TOTP_KEY']}
         self.assertTrue(protected.validate(legacy, existing, activation_schema='20260915_0016'))
 

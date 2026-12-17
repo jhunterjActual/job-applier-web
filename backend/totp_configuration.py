@@ -20,8 +20,8 @@ def validate(values, existing_keys, *, activation_schema=None):
         raw = base64.b64decode(key, altchars=b'-_', validate=True)
         if len(raw) != 32 or raw in {base64.urlsafe_b64decode(k) for k in existing_keys}:
             raise ValueError('Invalid enrollment configuration.')
-    if flag == '1' and (key is None or activation_schema not in (None, '20260915_0016', '20261005_0023')):
+    if flag == '1' and (key is None or activation_schema not in (None, '20260915_0016', '20261005_0023', '20261026_0024')):
         raise ValueError('Enrollment activation unavailable.')
-    if (removal == '1' or recovery == '1') and (flag != '1' or activation_schema != '20261005_0023'):
+    if (removal == '1' or recovery == '1') and (flag != '1' or activation_schema not in ('20261005_0023', '20261026_0024')):
         raise ValueError('Recovery/removal activation unavailable.')
     return flag == '1'

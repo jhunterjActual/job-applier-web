@@ -8,7 +8,8 @@ both synthetic owners, and skips without that explicit test URL.
 from __future__ import annotations
 
 import base64
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 import json
 import os
@@ -18,12 +19,16 @@ from unittest.mock import Mock, patch
 from fastapi.routing import APIRoute
 from fastapi.testclient import TestClient
 from sqlalchemy import text
+from sqlalchemy.engine import Engine
 
 import app as app_module
+import discovery_repository as discovery_repository_module
+from discovery_repository import PostgreSQLDiscoveryRepository
 import generated_material_repository as generated_material_module
 from local_users import AuthorizedLocalUser
 import object_store as object_store_module
 import postgres_database as postgres_database_module
+import provider_secrets as provider_secrets_module
 import stored_objects as stored_objects_module
 import test_postgres_rls as postgres_harness
 from provider_secrets import SHARED_SECRET_STORE
@@ -58,6 +63,8 @@ SHARED_ROUTE_POLICIES: dict[str, set[tuple[str, str]]] = {
     },
     "provider-context": {
         ("PUT", "/api/profile/secrets"),
+        ("GET", "/api/sources/status"),
+        ("PUT", "/api/sources/secrets"),
         ("POST", "/api/profile/ai-provider/validate"),
         ("POST", "/api/profile/maps-provider/validate"),
         ("POST", "/api/profile/upload-resume"),
@@ -271,6 +278,8 @@ class PostgreSQLCutoverRouteQualificationTests(unittest.TestCase):
                 "CAREERTRELLIS_DATA_STORE": "postgres",
                 "CAREERTRELLIS_DATABASE_URL": self.runtime_url,
                 "CAREERTRELLIS_PROVIDER_SECRET_STORE": SHARED_SECRET_STORE,
+                "CAREERTRELLIS_PROVIDER_SECRET_ACTIVE_KEY_ID": "route-test-kek",
+                "CAREERTRELLIS_PROVIDER_SECRET_KEYRING_B64": encoded_keyring,
                 "CAREERTRELLIS_OBJECT_STORE": "r2_encrypted",
                 "CAREERTRELLIS_OBJECT_STORE_ACTIVE_KEY_ID": "route-test-kek",
                 "CAREERTRELLIS_OBJECT_STORE_KEYRING_B64": encoded_keyring,
@@ -318,6 +327,7 @@ class PostgreSQLCutoverRouteQualificationTests(unittest.TestCase):
             ),
             patch.object(app_module, "get_db_connection", self.sqlite_fallback),
             patch.object(app_module, "provider_secret_store_kind", return_value=SHARED_SECRET_STORE),
+            patch.object(provider_secrets_module, "provider_secret_store_kind", return_value=SHARED_SECRET_STORE),
             patch.object(app_module, "current_provider_secret_configured", return_value=False),
             patch.object(app_module, "provider_key_configured", return_value=False),
             patch.object(app_module, "maps_provider_ready", return_value=False),
@@ -462,6 +472,7 @@ class PostgreSQLCutoverRouteQualificationTests(unittest.TestCase):
             "/api/jobs/cleanup-preview",
             "/api/job-suppressions",
             "/api/jobs/status",
+            "/api/sources/status",
             "/api/source-diagnostics",
             "/api/source-diagnostics/export",
             "/api/source-diagnostics/maintainer-report",
@@ -620,13 +631,507 @@ class PostgreSQLCutoverRouteQualificationTests(unittest.TestCase):
         for path in (
             "/api/profile",
             "/api/jobs",
+            "/api/sources/status",
             "/api/data-export",
             f"/api/private-objects/{self.objects[self.user_one].metadata.id}",
         ):
             with self.subTest(path=path):
                 response = self.client.get(path)
                 self.assertEqual(401, response.status_code, response.text)
+        unauth_put = self.client.put("/api/sources/secrets", json={"usajobs_api_key": "x"})
+        self.assertEqual(401, unauth_put.status_code, unauth_put.text)
         self.sqlite_fallback.assert_not_called()
+
+    def test_sources_secrets_and_status_route_through_postgres_per_owner(self) -> None:
+        put_resp = self.client.put(
+            "/api/sources/secrets",
+            cookies={SESSION_COOKIE_NAME: "user_tenant_one"},
+            json={
+                "usajobs_api_key": "usa-secret-one",
+                "usajobs_user_agent": "owner1@example.test",
+            },
+        )
+        self.assertEqual(200, put_resp.status_code, put_resp.text)
+        put_body = put_resp.json()
+        self.assertTrue(put_body["success"])
+        self.assertTrue(put_body["usajobs_api_key_configured"])
+        self.assertTrue(put_body["usajobs_user_agent_configured"])
+        self.assertNotIn("usa-secret-one", put_resp.text)
+
+        one_status = self._get("user_tenant_one", "/api/sources/status").json()
+        two_status = self._get("user_tenant_two", "/api/sources/status").json()
+        one_usa = next(row for row in one_status if row["id"] == "usajobs")
+        two_usa = next(row for row in two_status if row["id"] == "usajobs")
+        self.assertTrue(one_usa["configured"])
+        self.assertFalse(two_usa["configured"])
+        self.sqlite_fallback.assert_not_called()
+
+    def test_jobs_route_returns_owner_isolated_provenance_fit_and_freshness(self) -> None:
+        repo_one = PostgreSQLDiscoveryRepository(self.user_one, engine=self.runtime_engine)
+        repo_two = PostgreSQLDiscoveryRepository(self.user_two, engine=self.runtime_engine)
+
+        repo_one.upsert_job_provenance(
+            {
+                "url": "https://example.test/one",
+                "requisition_id": "REQ-ONE",
+                "primary_source": "greenhouse",
+                "also_seen_on": ["adzuna"],
+                "first_seen_at": "2026-10-10T00:00:00Z",
+                "last_seen_at": "2026-10-11T00:00:00Z",
+                "uncertain_duplicate": True,
+                "fit_breakdown": {"deterministic_score": 88, "score_source": "deterministic_only"},
+                "freshness": {"label": "Recent (<7d)", "age_days": 1},
+            }
+        )
+        repo_two.upsert_job_provenance(
+            {
+                "url": "https://example.test/two",
+                "requisition_id": "REQ-TWO",
+                "primary_source": "lever",
+                "also_seen_on": ["remotive"],
+                "first_seen_at": "2026-10-05T00:00:00Z",
+                "last_seen_at": "2026-10-06T00:00:00Z",
+                "uncertain_duplicate": False,
+                "fit_breakdown": {"deterministic_score": 54, "score_source": "deterministic_only"},
+                "freshness": {"label": "Older (14d+)", "age_days": 20},
+            }
+        )
+
+        one_resp = self._get("user_tenant_one", "/api/jobs")
+        two_resp = self._get("user_tenant_two", "/api/jobs")
+        self.assertEqual(200, one_resp.status_code, one_resp.text)
+        self.assertEqual(200, two_resp.status_code, two_resp.text)
+
+        one_jobs = one_resp.json()
+        two_jobs = two_resp.json()
+        self.assertEqual([self.job_one], [row["id"] for row in one_jobs])
+        self.assertEqual([self.job_two], [row["id"] for row in two_jobs])
+
+        self.assertEqual(
+            {"deterministic_score": 88, "score_source": "deterministic_only"},
+            one_jobs[0]["fit_breakdown"],
+        )
+        self.assertEqual({"label": "Recent (<7d)", "age_days": 1}, one_jobs[0]["freshness"])
+        self.assertEqual(
+            {
+                "primary_source": "greenhouse",
+                "also_seen_on": ["adzuna"],
+                "first_seen_at": "2026-10-10T00:00:00Z",
+                "last_seen_at": "2026-10-11T00:00:00Z",
+                "uncertain_duplicate": True,
+            },
+            one_jobs[0]["provenance"],
+        )
+
+        self.assertEqual(
+            {"deterministic_score": 54, "score_source": "deterministic_only"},
+            two_jobs[0]["fit_breakdown"],
+        )
+        self.assertEqual({"label": "Older (14d+)", "age_days": 20}, two_jobs[0]["freshness"])
+        self.assertEqual(
+            {
+                "primary_source": "lever",
+                "also_seen_on": ["remotive"],
+                "first_seen_at": "2026-10-05T00:00:00Z",
+                "last_seen_at": "2026-10-06T00:00:00Z",
+                "uncertain_duplicate": False,
+            },
+            two_jobs[0]["provenance"],
+        )
+        self.sqlite_fallback.assert_not_called()
+
+
+class SharedSearchSecretBoundaryTests(unittest.TestCase):
+    """Offline checks ensuring shared-host search secret paths never fall back to SQLite."""
+
+    def test_misconfigured_shared_host_never_touches_sqlite(self) -> None:
+        sqlite_factory = Mock(side_effect=AssertionError("shared host must not touch SQLite"))
+        with patch.dict(
+            os.environ,
+            {
+                "CAREERTRELLIS_ENVIRONMENT": "staging",
+                "CAREERTRELLIS_PROVIDER_SECRET_STORE": SHARED_SECRET_STORE,
+                "CAREERTRELLIS_PROVIDER_SECRET_ACTIVE_KEY_ID": "",
+                "CAREERTRELLIS_PROVIDER_SECRET_KEYRING_B64": "",
+            },
+            clear=False,
+        ):
+            creds = provider_secrets_module.load_search_provider_credentials(
+                101,
+                sqlite_connection_factory=sqlite_factory,
+            )
+        sqlite_factory.assert_not_called()
+        self.assertEqual("", creds["usajobs_api_key"])
+
+    def test_sources_status_and_secrets_in_shared_mode_never_touch_sqlite(self) -> None:
+        sqlite_factory = Mock(side_effect=AssertionError("shared route attempted SQLite fallback"))
+        stored: dict[tuple[int, str], str] = {}
+
+        def fake_update(owner_id, updates):
+            for prov, val in updates.items():
+                if str(val).strip():
+                    stored[(int(owner_id), str(prov))] = str(val).strip()
+                else:
+                    stored.pop((int(owner_id), str(prov)), None)
+
+        def fake_load(owner_id, prov):
+            return stored.get((int(owner_id), str(prov)), "")
+
+        with ExitStack() as stack:
+            stack.enter_context(patch.object(app_module.signup_http, "enabled", return_value=False))
+            stack.enter_context(patch.object(app_module, "get_auth_configuration", return_value=Mock()))
+            stack.enter_context(patch.object(app_module, "check_postgres_ready"))
+            stack.enter_context(patch.object(app_module, "data_store_kind", return_value=app_module.SHARED_DATA_STORE))
+            stack.enter_context(patch.object(app_module, "get_db_connection", sqlite_factory))
+            stack.enter_context(patch.object(app_module, "provider_secret_store_kind", return_value=SHARED_SECRET_STORE))
+            stack.enter_context(patch.object(provider_secrets_module, "provider_secret_store_kind", return_value=SHARED_SECRET_STORE))
+            stack.enter_context(patch.object(provider_secrets_module, "update_provider_secrets", side_effect=fake_update))
+            stack.enter_context(patch.object(provider_secrets_module, "load_provider_secret", side_effect=fake_load))
+            stack.enter_context(patch.object(
+                app_module,
+                "authenticate_session",
+                return_value=SessionAuthentication(status="authenticated", workos_user_id="synth-1", session_id="s-1"),
+            ))
+            stack.enter_context(patch.object(
+                app_module,
+                "authorized_local_user",
+                return_value=AuthorizedLocalUser(id=101, role="user"),
+            ))
+            client = TestClient(app_module.app, base_url="http://localhost")
+            stack.callback(client.close)
+
+            put_resp = client.put(
+                "/api/sources/secrets",
+                json={"usajobs_api_key": "shared-usa-key", "usajobs_user_agent": "ops@example.test"},
+            )
+            self.assertEqual(200, put_resp.status_code, put_resp.text)
+            self.assertTrue(put_resp.json()["usajobs_api_key_configured"])
+            self.assertNotIn("shared-usa-key", put_resp.text)
+
+            status_resp = client.get("/api/sources/status")
+            self.assertEqual(200, status_resp.status_code, status_resp.text)
+            usa_row = next(row for row in status_resp.json() if row["id"] == "usajobs")
+            self.assertTrue(usa_row["configured"])
+
+        sqlite_factory.assert_not_called()
+
+
+class _FakeMappingsResult:
+    def __init__(self, rows: list[dict[str, object]]):
+        self._rows = rows
+
+    def all(self) -> list[dict[str, object]]:
+        return list(self._rows)
+
+    def one_or_none(self) -> dict[str, object] | None:
+        return self._rows[0] if self._rows else None
+
+    def first(self) -> dict[str, object] | None:
+        return self._rows[0] if self._rows else None
+
+    def fetchone(self) -> dict[str, object] | None:
+        return self._rows[0] if self._rows else None
+
+
+class _FakeExecuteResult:
+    def __init__(self, rows: list[dict[str, object]] | None = None, rowcount: int = 0):
+        self._rows = rows or []
+        self.rowcount = rowcount
+
+    def mappings(self) -> _FakeMappingsResult:
+        return _FakeMappingsResult(self._rows)
+
+    def all(self):
+        return list(self._rows)
+
+
+class _FakeDiscoveryConnection:
+    """In-memory SQL simulation for offline PostgreSQLDiscoveryRepository unit tests."""
+
+    def __init__(self) -> None:
+        self.cursors: dict[tuple[int, str], dict[str, object]] = {}
+        self.provenance: dict[tuple[int, str], dict[str, object]] = {}
+        self.executed: list[tuple[str, dict[str, object]]] = []
+
+    @staticmethod
+    def _parse_json_field(value: object, default: object) -> object:
+        if value is None:
+            return default
+        if isinstance(value, str):
+            try:
+                return json.loads(value)
+            except (ValueError, TypeError):
+                return default
+        return value
+
+    def execute(self, statement: object, params: dict[str, object] | None = None) -> _FakeExecuteResult:
+        sql = " ".join(str(statement).split())
+        sql_lower = sql.lower()
+        bound = dict(params or {})
+        self.executed.append((sql, bound))
+
+        if "pg_advisory_xact_lock" in sql_lower:
+            return _FakeExecuteResult()
+
+        if "insert into careertrellis.discovery_cursors" in sql_lower:
+            owner = int(bound.get("owner_user_id") or bound.get("owner") or 0)
+            key = str(bound.get("provider_key") or "")
+            page = int(bound.get("last_cursor_page") or 0)
+            last_seen = str(bound.get("last_seen_published_at") or "")
+            updated_at = bound.get("updated_at") or datetime.now(timezone.utc)
+            existing = self.cursors.get((owner, key))
+            if existing:
+                if last_seen:
+                    existing["last_seen_published_at"] = last_seen
+                existing["last_cursor_page"] = page
+                existing["updated_at"] = updated_at
+            else:
+                self.cursors[(owner, key)] = {
+                    "provider_key": key,
+                    "last_cursor_page": page,
+                    "last_seen_published_at": last_seen,
+                    "updated_at": updated_at,
+                }
+            return _FakeExecuteResult(rowcount=1)
+
+        if "from careertrellis.discovery_cursors" in sql_lower:
+            owner = int(bound.get("owner_user_id") or bound.get("owner") or 0)
+            key = str(bound.get("provider_key") or "")
+            row = self.cursors.get((owner, key))
+            return _FakeExecuteResult([dict(row)] if row else [])
+
+        if "insert into careertrellis.job_provenance" in sql_lower:
+            owner = int(bound.get("owner_user_id") or bound.get("owner") or 0)
+            url = str(bound.get("url") or "")
+            existing = self.provenance.get((owner, url))
+            req_id = str(bound.get("requisition_id") or "")
+            primary_source = str(bound.get("primary_source") or "")
+            also_raw = bound.get("also_seen_on") if "also_seen_on" in bound else bound.get("also_seen_on_json")
+            also_list = self._parse_json_field(also_raw, [])
+            first_seen = str(bound.get("first_seen_at") or "")
+            last_seen = str(bound.get("last_seen_at") or "")
+            uncertain = bool(bound.get("uncertain_duplicate"))
+            fit_raw = bound.get("fit_breakdown") if "fit_breakdown" in bound else bound.get("fit_breakdown_json")
+            fresh_raw = bound.get("freshness") if "freshness" in bound else bound.get("freshness_json")
+            fit = self._parse_json_field(fit_raw, {})
+            fresh = self._parse_json_field(fresh_raw, {})
+
+            if existing:
+                if req_id:
+                    existing["requisition_id"] = req_id
+                if not existing["primary_source"] and primary_source:
+                    existing["primary_source"] = primary_source
+                if not existing["first_seen_at"] and first_seen:
+                    existing["first_seen_at"] = first_seen
+                existing["last_seen_at"] = last_seen
+                existing["uncertain_duplicate"] = bool(existing["uncertain_duplicate"]) or uncertain
+                incoming_also = [str(item).strip().lower() for item in (also_list if isinstance(also_list, list) else []) if item]
+                merged_also = [
+                    item
+                    for item in dict.fromkeys(list(existing["also_seen_on"]) + incoming_also)
+                    if item and item != existing["primary_source"]
+                ]
+                existing["also_seen_on"] = merged_also
+                existing["also_seen_on_json"] = json.dumps(merged_also)
+                if isinstance(fit, dict) and fit:
+                    existing["fit_breakdown"] = fit
+                    existing["fit_breakdown_json"] = json.dumps(fit)
+                if isinstance(fresh, dict) and fresh:
+                    existing["freshness"] = fresh
+                    existing["freshness_json"] = json.dumps(fresh)
+            else:
+                self.provenance[(owner, url)] = {
+                    "url": url,
+                    "requisition_id": req_id,
+                    "primary_source": primary_source,
+                    "also_seen_on": list(also_list) if isinstance(also_list, list) else [],
+                    "also_seen_on_json": json.dumps(also_list if isinstance(also_list, list) else []),
+                    "first_seen_at": first_seen,
+                    "last_seen_at": last_seen,
+                    "uncertain_duplicate": uncertain,
+                    "fit_breakdown": fit if isinstance(fit, dict) else {},
+                    "fit_breakdown_json": json.dumps(fit if isinstance(fit, dict) else {}),
+                    "freshness": fresh if isinstance(fresh, dict) else {},
+                    "freshness_json": json.dumps(fresh if isinstance(fresh, dict) else {}),
+                }
+            return _FakeExecuteResult(rowcount=1)
+
+        if "from careertrellis.job_provenance" in sql_lower:
+            owner = int(bound.get("owner_user_id") or bound.get("owner") or 0)
+            if "url = :url" in sql_lower:
+                url = str(bound.get("url") or "")
+                row = self.provenance.get((owner, url))
+                return _FakeExecuteResult([dict(row)] if row else [])
+            if "urls" in bound:
+                requested = set(bound["urls"] or [])
+                rows = [
+                    dict(row)
+                    for (row_owner, row_url), row in self.provenance.items()
+                    if row_owner == owner and row_url in requested
+                ]
+                return _FakeExecuteResult(rows)
+            rows = [
+                dict(row)
+                for (row_owner, _), row in self.provenance.items()
+                if row_owner == owner
+            ]
+            return _FakeExecuteResult(rows)
+
+        raise AssertionError(f"Unexpected SQL in fake discovery connection: {sql}")
+
+
+class PostgreSQLDiscoveryMetadataUnitTests(unittest.TestCase):
+    """Offline unit tests for PostgreSQLDiscoveryRepository cursor & provenance methods."""
+
+    def setUp(self) -> None:
+        self.connection = _FakeDiscoveryConnection()
+        self.engine = Mock(spec=Engine)
+
+        @contextmanager
+        def fake_tenant_transaction(_engine: object, _owner_user_id: int):
+            yield self.connection
+
+        self._patcher = patch.object(
+            discovery_repository_module,
+            "tenant_transaction",
+            side_effect=fake_tenant_transaction,
+        )
+        self._patcher.start()
+        self.addCleanup(self._patcher.stop)
+
+    def test_works_regardless_of_data_store_setting(self) -> None:
+        repo = PostgreSQLDiscoveryRepository(42, engine=self.engine)
+        for store_kind in ("sqlite", "postgres"):
+            with self.subTest(store_kind=store_kind), patch.dict(
+                os.environ, {"CAREERTRELLIS_DATA_STORE": store_kind}, clear=False
+            ):
+                repo.set_cursor("themuse", 3, f"2026-10-20T00:00:00Z-{store_kind}")
+                cursor = repo.get_cursor("themuse")
+                self.assertIsNotNone(cursor)
+                self.assertEqual(3, cursor["last_cursor_page"])
+
+                written = repo.upsert_job_provenance(
+                    {
+                        "url": f"https://example.test/job-{store_kind}",
+                        "primary_source": "greenhouse",
+                        "also_seen_on": ["adzuna"],
+                    }
+                )
+                self.assertEqual(1, written)
+                loaded = repo.get_job_provenance_map([f"https://example.test/job-{store_kind}"])
+                self.assertIn(f"https://example.test/job-{store_kind}", loaded)
+
+    def test_cursor_bounds_expiry_and_iso_timestamp_conversion(self) -> None:
+        repo = PostgreSQLDiscoveryRepository(42, engine=self.engine)
+
+        # Empty / whitespace keys are no-ops.
+        repo.set_cursor("", 2, "2026-10-20T00:00:00Z")
+        repo.set_cursor("   ", 2, "2026-10-20T00:00:00Z")
+        self.assertEqual([], self.connection.executed)
+        self.assertIsNone(repo.get_cursor(""))
+        self.assertIsNone(repo.get_cursor("   "))
+        self.assertEqual([], self.connection.executed)
+
+        # Negative page clamped to 0, key[:120], last_seen[:64], non-empty last_seen preserved.
+        repo.set_cursor("  " + ("p" * 135) + "  ", -7, "  " + ("t" * 80) + "  ")
+        bounded = repo.get_cursor("p" * 135)
+        self.assertIsNotNone(bounded)
+        self.assertEqual("p" * 120, bounded["provider_key"])
+        self.assertEqual(0, bounded["last_cursor_page"])
+        self.assertEqual("t" * 64, bounded["last_seen_published_at"])
+        self.assertIsInstance(bounded["updated_at"], str)
+        datetime.fromisoformat(bounded["updated_at"].replace("Z", "+00:00"))
+
+        repo.set_cursor("themuse", 6, "2026-10-21T00:00:00Z")
+        repo.set_cursor("themuse", 8, "")
+        preserved = repo.get_cursor("themuse")
+        self.assertEqual(8, preserved["last_cursor_page"])
+        self.assertEqual("2026-10-21T00:00:00Z", preserved["last_seen_published_at"])
+
+        # Cursor > 24 hours old resets last_cursor_page to 0 while keeping last_seen and ISO updated_at.
+        stale_ts = datetime.now(timezone.utc) - timedelta(hours=25)
+        self.connection.cursors[(42, "themuse")]["updated_at"] = stale_ts
+        expired = repo.get_cursor("themuse")
+        self.assertEqual(0, expired["last_cursor_page"])
+        self.assertEqual("2026-10-21T00:00:00Z", expired["last_seen_published_at"])
+        self.assertEqual(stale_ts.isoformat(), expired["updated_at"])
+
+    def test_provenance_preservation_merge_and_chunked_lookup(self) -> None:
+        repo = PostgreSQLDiscoveryRepository(42, engine=self.engine)
+        url = "https://boards.greenhouse.io/acme/jobs/555"
+
+        self.assertEqual(
+            1,
+            repo.upsert_job_provenance(
+                {
+                    "url": url + "/?utm_source=email",
+                    "requisition_id": "REQ-555",
+                    "primary_source": "Greenhouse",
+                    "also_seen_on": "Adzuna",
+                    "first_seen_at": "2026-10-01T00:00:00Z",
+                    "last_seen_at": "2026-10-01T01:00:00Z",
+                    "uncertain_duplicate": False,
+                    "fit_breakdown": {"deterministic_score": 80},
+                    "freshness": {"label": "Recent (<7d)"},
+                }
+            ),
+        )
+        # Empty {}, whitespace requisition_id, string also_seen_on, primary_source exclusion,
+        # and uncertain_duplicate OR-latch.
+        self.assertEqual(
+            1,
+            repo.upsert_job_provenance(
+                {
+                    "url": url,
+                    "requisition_id": "   ",
+                    "primary_source": "lever",
+                    "also_seen_on": ["Greenhouse", "Remotive", "ADZUNA"],
+                    "first_seen_at": "2026-10-15T00:00:00Z",
+                    "uncertain_duplicate": True,
+                    "fit_breakdown": {},
+                    "freshness": {},
+                }
+            ),
+        )
+        self.assertEqual(
+            1,
+            repo.upsert_job_provenance(
+                {
+                    "url": url,
+                    "also_seen_on": "SerpAPI",
+                    "uncertain_duplicate": False,
+                }
+            ),
+        )
+        row = repo.get_job_provenance_map([url])[url]
+        self.assertEqual("REQ-555", row["requisition_id"])
+        self.assertEqual("greenhouse", row["primary_source"])
+        self.assertEqual("2026-10-01T00:00:00Z", row["first_seen_at"])
+        self.assertEqual(["adzuna", "remotive", "serpapi"], row["also_seen_on"])
+        self.assertTrue(row["uncertain_duplicate"])
+        self.assertEqual({"deterministic_score": 80}, row["fit_breakdown"])
+        self.assertEqual({"label": "Recent (<7d)"}, row["freshness"])
+
+        # get_job_provenance_map([]) returns {} without querying; None returns all rows.
+        self.connection.executed.clear()
+        self.assertEqual({}, repo.get_job_provenance_map([]))
+        self.assertEqual([], self.connection.executed)
+        self.assertEqual([url], list(repo.get_job_provenance_map(None).keys()))
+
+        # > 400 URLs issues chunked ANY(CAST(:urls AS text[])) queries.
+        self.connection.executed.clear()
+        urls = [f"https://example.test/p/{idx}" for idx in range(405)] + [url]
+        chunked = repo.get_job_provenance_map(urls)
+        self.assertEqual([url], list(chunked.keys()))
+        selects = [
+            (sql, params)
+            for sql, params in self.connection.executed
+            if "from careertrellis.job_provenance" in sql.lower()
+        ]
+        self.assertEqual(2, len(selects))
+        self.assertEqual([400, 6], [len(params["urls"]) for _, params in selects])
+        for sql, _ in selects:
+            self.assertIn("any(cast(:urls as text[]))", sql.lower())
 
 
 if __name__ == "__main__":

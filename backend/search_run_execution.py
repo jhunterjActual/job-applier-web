@@ -10,7 +10,8 @@ from threading import Event, Lock, Thread
 from database import get_db_connection
 from discovery_repository import runtime_discovery_repository
 from operations import OperationCancelled
-from provider_secrets import owner_user_scope
+from provider_secrets import load_search_provider_credentials, owner_user_scope
+from role_queries import decode_search_options
 from search_run_repository import (
     DEFAULT_LEASE_SECONDS,
     SearchRunClaim,
@@ -151,12 +152,31 @@ def execute_search_claim(
                         "reserve_search_request": lambda: reserve(
                             claim.owner_user_id, claim.run_id, serper_key, lease.checkpoint),
                     }
+                try:
+                    decoded_keywords, search_options = decode_search_options(claim.keywords)
+                except ValueError:
+                    decoded_keywords = claim.keywords
+                    search_options = {"search_scope": "title", "expand_metro": False, "remote_only": False}
+                search_credentials = load_search_provider_credentials(
+                    claim.owner_user_id,
+                    sqlite_connection_factory=get_db_connection,
+                )
+                extra_options: dict[str, object] = {}
+                if search_options.get("search_scope") != "title":
+                    extra_options["search_scope"] = search_options["search_scope"]
+                if search_options.get("expand_metro"):
+                    extra_options["expand_metro"] = True
+                if search_options.get("remote_only"):
+                    extra_options["remote_only"] = True
+                if any(v for k, v in search_credentials.items() if k != "adzuna_country"):
+                    extra_options["search_credentials"] = search_credentials
                 result = run_job_search_and_matching(
-                    claim.keywords,
+                    decoded_keywords,
                     claim.location,
                     lease.checkpoint,
                     progress_update=lease.progress,
                     **serper_options,
+                    **extra_options,
                 )
                 lease.checkpoint()
                 _save_source_diagnostic_history(result)

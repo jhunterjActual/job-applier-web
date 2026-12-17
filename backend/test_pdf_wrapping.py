@@ -78,7 +78,7 @@ class PDFWrappingTests(unittest.TestCase):
         path = self.root / "oversized.pdf"
         content = "# Alex Example\n\n" + "\n\n".join(
             f"Synthetic paragraph {index}: verified engineering responsibilities and evidence." for index in range(200))
-        with self.assertRaisesRegex(ValueError, r"^Generated document exceeds the 1-page limit after compact formatting\. Shorten the source content and regenerate it\.$"):
+        with self.assertRaisesRegex(ValueError, r"^Generated document exceeds the 1-page limit after compact formatting \(rendered \d+ pages\)\. Shorten the source content and regenerate it\.$"):
             self.renderer.generate_resume_pdf(content, str(path), max_pages=1)
         self.assertFalse(path.exists())
 

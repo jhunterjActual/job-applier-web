@@ -71,6 +71,12 @@ PROVIDER_DOMAINS = {
     "ashby": "ashbyhq.com",
     "smartrecruiters": "smartrecruiters.com",
 }
+_PATH_ONLY_PROVIDERS = frozenset({
+    "greenhouse", "lever", "ashby", "smartrecruiters",
+    "weworkremotely", "jobicy", "workday",
+})
+_ADZUNA_HOST_RE = re.compile(r"^(?:www\.)?adzuna\.(?:com|co\.[a-z]{2}|[a-z]{2,3})$")
+_IHIRE_HOST_RE = re.compile(r"^(?:www\.)?ihire[a-z0-9-]*\.com$")
 
 
 class AdjacentSearchRole(BaseModel):
@@ -121,9 +127,13 @@ def canonicalize_job_url(url: str) -> str:
     """Normalize a web posting URL while preserving unknown-site identifiers."""
     try:
         parsed = urllib.parse.urlsplit(url.strip())
-        if parsed.hostname in {'employment.udayton.edu', 'www.ziprecruiter.com', 'ziprecruiter.com'}:
+        host_raw = (parsed.hostname or "").lower()
+        if host_raw in {'employment.udayton.edu', 'www.ziprecruiter.com', 'ziprecruiter.com'}:
             from additional_sources import canonical_source_url
             return canonical_source_url(url.strip()) or ''
+        if host_raw == "jobapscloud.com" or host_raw.endswith(".jobapscloud.com"):
+            from ats_detail_extractors import canonicalize_jobaps_url
+            return canonicalize_jobaps_url(url.strip()) or ""
         scheme = parsed.scheme.lower()
         host = (parsed.hostname or "").encode("idna").decode("ascii").lower()
         if scheme not in {"http", "https"} or not host or parsed.username or parsed.password:
@@ -140,11 +150,12 @@ def canonicalize_job_url(url: str) -> str:
         if provider == "ashby" and len(path_segments) >= 3 and path_segments[-1].lower() == "application":
             normalized_path = "/" + "/".join(path_segments[:-1])
         query = ""
-        if provider == "unknown" and parsed.query:
+        if provider not in _PATH_ONLY_PROVIDERS and parsed.query:
+            tracking = TRACKING_QUERY_KEYS | {"gh_src", "lever-source", "lever-origin", "trk"}
             retained = [
                 (key, value)
                 for key, value in urllib.parse.parse_qsl(parsed.query, keep_blank_values=True)
-                if not key.lower().startswith("utm_") and key.lower() not in TRACKING_QUERY_KEYS
+                if not key.lower().startswith("utm_") and key.lower() not in tracking
             ]
             query = urllib.parse.urlencode(sorted(retained))
         return urllib.parse.urlunsplit((scheme, netloc, normalized_path, query, ""))
@@ -158,7 +169,7 @@ def provider_for_url(url: str) -> str:
         return "greenhouse"
     if host in {"jobs.lever.co", "jobs.eu.lever.co"}:
         return "lever"
-    if host == "jobs.ashbyhq.com":
+    if host in {"jobs.ashbyhq.com", "ashbyhq.com"}:
         return "ashby"
     if host == "jobs.smartrecruiters.com":
         return "smartrecruiters"
@@ -170,6 +181,33 @@ def provider_for_url(url: str) -> str:
         return 'udayton'
     if host in {'ziprecruiter.com', 'www.ziprecruiter.com'}:
         return 'ziprecruiter'
+    if host.endswith(".myworkdayjobs.com"):
+        return "workday"
+    if host == "jobapscloud.com" or host.endswith(".jobapscloud.com"):
+        return "jobaps"
+    if host == "usajobs.gov" or host.endswith(".usajobs.gov"):
+        return "usajobs"
+    if host == "adzuna.com" or host.endswith(".adzuna.com") or _ADZUNA_HOST_RE.fullmatch(host):
+        return "adzuna"
+    if host == "remotive.com" or host.endswith(".remotive.com"):
+        return "remotive"
+    if host == "arbeitnow.com" or host.endswith(".arbeitnow.com"):
+        return "arbeitnow"
+    if host == "himalayas.app" or host.endswith(".himalayas.app"):
+        return "himalayas"
+    if host == "themuse.com" or host.endswith(".themuse.com"):
+        return "themuse"
+    if host == "linkedin.com" or host.endswith(".linkedin.com"):
+        return "linkedin"
+    if host == "indeed.com" or host.endswith(".indeed.com"):
+        return "indeed"
+    if (
+        host == "joinhandshake.com" or host.endswith(".joinhandshake.com")
+        or host == "handshake.com" or host.endswith(".handshake.com")
+    ):
+        return "handshake"
+    if host == "ihire.com" or host.endswith(".ihire.com") or _IHIRE_HOST_RE.fullmatch(host):
+        return "ihire"
     return "unknown"
 
 
@@ -235,17 +273,24 @@ def _protect_browser_network(context) -> None:
 def _plain_text(value: object) -> str:
     """Convert JSON-LD or HTML text into a compact human-editable string."""
     if isinstance(value, list):
-        value = "\n".join(_plain_text(item) for item in value)
-    elif isinstance(value, dict):
-        value = next((
-            _plain_text(value.get(key))
+        return " ".join(part for item in value if (part := _plain_text(item)))
+    if isinstance(value, dict):
+        return next((
+            text
             for key in ("name", "@value", "text", "value")
-            if _plain_text(value.get(key))
+            if (text := _plain_text(value.get(key)))
         ), "")
     if not isinstance(value, str):
         return ""
-    without_tags = re.sub(r"<[^>]+>", " ", value)
-    return " ".join(html.unescape(without_tags).split())
+    import ats_detail_extractors as extractors
+
+    text = value
+    for _ in range(5):
+        unescaped = html.unescape(text)
+        if unescaped == text:
+            break
+        text = unescaped
+    return " ".join(extractors.plain_text(text).split())
 
 
 def _job_posting_json_ld(page) -> dict:
@@ -759,6 +804,21 @@ def _bounded_job_details(details: dict) -> dict:
     return bounded
 
 
+def _health_provider_for_candidate(
+    url: str,
+    item: dict | None = None,
+    provider_health: dict | None = None,
+) -> str:
+    provider = provider_for_url(url)
+    if provider != "unknown":
+        return provider
+    if isinstance(item, dict):
+        src = str(item.get("source") or "").strip().lower()
+        if src and (provider_health is None or src in provider_health):
+            return src
+    return provider
+
+
 def _append_candidate_with_budget(
     item: dict,
     results: list,
@@ -770,7 +830,7 @@ def _append_candidate_with_budget(
     url = canonicalize_job_url(item.get("url", ""))
     if not url:
         return False
-    provider = provider_for_url(url)
+    provider = _health_provider_for_candidate(url, item, provider_health)
     if url in seen_urls:
         if provider in provider_health:
             health = provider_health[provider]
@@ -913,46 +973,66 @@ def _smartrecruiters_structured_metadata(page, url: str) -> dict:
 
 def is_specific_job_url(url: str) -> bool:
     """
-    Validates if a Lever, Greenhouse, Ashby, or SmartRecruiters URL is a
+    Validates if a supported ATS, public feed, or partner URL is a
     specific job posting rather than a generic boards or careers landing page.
-    
-    Args:
-        url (str): The URL to validate.
-        
-    Returns:
-        bool: True if it matches the specific job posting structure, False otherwise.
     """
     try:
-        if provider_for_url(url) in {'udayton', 'ziprecruiter'}:
+        provider = provider_for_url(url)
+        if provider in {'udayton', 'ziprecruiter'}:
             from additional_sources import canonical_source_url
             return canonical_source_url(url) is not None
-        if provider_for_url(url) in {"weworkremotely", "jobicy"}:
+        if provider in {"weworkremotely", "jobicy"}:
             from public_job_feeds import canonical_url
             return canonical_url(url) is not None
+        if provider == "workday":
+            from ats_detail_extractors import _parse_workday_url_parts
+            return _parse_workday_url_parts(url) is not None
+        if provider == "jobaps":
+            from ats_detail_extractors import canonicalize_jobaps_url
+            return canonicalize_jobaps_url(url) is not None
+
         parsed = urllib.parse.urlparse(url)
         host = (parsed.hostname or "").lower()
         path = parsed.path.strip("/")
         segments = [s for s in path.split("/") if s]
-        
+
+        if provider == "usajobs":
+            return bool(re.search(r"/(?:job|ViewDetails)/[0-9]{5,15}(?:/|$)", parsed.path, re.I))
+        if provider == "adzuna":
+            return bool(re.search(r"/(?:land/ad|details)/[A-Za-z0-9_-]+", parsed.path, re.I))
+        if provider == "remotive":
+            return "/remote-jobs/" in parsed.path.lower() and len(segments) >= 3
+        if provider == "arbeitnow":
+            return "/jobs/" in parsed.path.lower() and len(segments) >= 2
+        if provider == "himalayas":
+            return "/companies/" in parsed.path.lower() and "/jobs/" in parsed.path.lower()
+        if provider == "themuse":
+            return "/jobs/" in parsed.path.lower() and len(segments) >= 3
+        if provider == "linkedin":
+            qs = urllib.parse.parse_qs(parsed.query)
+            return "/jobs/view/" in parsed.path.lower() or bool(qs.get("currentJobId"))
+        if provider == "indeed":
+            qs = urllib.parse.parse_qs(parsed.query)
+            return "/viewjob" in parsed.path.lower() or "/rc/clk" in parsed.path.lower() or bool(qs.get("jk"))
+        if provider == "handshake":
+            return "/jobs/" in parsed.path.lower() or "/stu/jobs/" in parsed.path.lower()
+        if provider == "ihire":
+            return "/job/" in parsed.path.lower() or "/jobs/" in parsed.path.lower()
+
         if host in {"boards.greenhouse.io", "job-boards.greenhouse.io"}:
-            # Greenhouse specific postings must contain 'jobs' in segments and have at least 3 segments (e.g., /company/jobs/id)
             return "jobs" in segments and len(segments) >= 3
-            
+
         elif host in {"jobs.lever.co", "jobs.eu.lever.co"}:
-            # Lever specific postings must have exactly 2 segments (e.g., /company/job-uuid)
             if len(segments) == 2:
-                # Avoid standard routing endpoints if any
                 return segments[1] not in ["careers", "login", "logo", "about"]
             return False
-            
-        elif host == "jobs.ashbyhq.com":
-            # Ashby postings look like jobs.ashbyhq.com/company/job-id or ashbyhq.com/company/jobs/job-id
+
+        elif host in {"jobs.ashbyhq.com", "ashbyhq.com"}:
             return len(segments) >= 2 and segments[-1] not in ["careers", "login", "about"]
-            
+
         elif host == "jobs.smartrecruiters.com":
-            # SmartRecruiters postings look like jobs.smartrecruiters.com/company/job-id
             return len(segments) == 2 and segments[1] not in ["careers", "login"]
-            
+
         return False
     except Exception:
         return False
@@ -964,18 +1044,23 @@ def _canonical_redirected_job_url(requested_url: str, final_url: str) -> str:
     if not canonical_url:
         return ""
     requested_provider = provider_for_url(requested_url)
-    if requested_provider in PROVIDER_DOMAINS or requested_provider in {'udayton', 'ziprecruiter'}:
+    if requested_provider == "adzuna":
+        # Adzuna /land/ad/... links intentionally redirect to employer postings.
+        return canonical_url
+    if requested_provider in PROVIDER_DOMAINS or requested_provider in {
+        'udayton', 'ziprecruiter', 'workday', 'jobaps', 'usajobs',
+    }:
         if (
             provider_for_url(canonical_url) != requested_provider
             or not is_specific_job_url(canonical_url)
         ):
             return ""
-        if requested_provider in {'udayton', 'ziprecruiter'}:
+        if requested_provider in {'udayton', 'ziprecruiter', 'jobaps'}:
             before = urllib.parse.urlsplit(canonicalize_job_url(requested_url))
             after = urllib.parse.urlsplit(canonical_url)
             if requested_provider == 'udayton' and before.path.split('/')[3] != after.path.split('/')[3]:
                 return ''
-            if requested_provider == 'ziprecruiter' and before.query != after.query:
+            if requested_provider in {'ziprecruiter', 'jobaps'} and before.query != after.query:
                 return ''
     return canonical_url
 
@@ -1554,11 +1639,25 @@ def _scrape_job_details_browser(url: str, allow_partial: bool = False, diagnosti
     return details
 
 
+_API_FIRST_PROVIDERS = frozenset({
+    "greenhouse", "ashby", "smartrecruiters", "workday",
+    "udayton", "jobaps", "ziprecruiter", "usajobs",
+})
+_PARTNER_HTML_PROVIDERS = frozenset({"linkedin", "indeed", "handshake", "ihire"})
+
+
+def _validate_public_url_tuple(url: str) -> tuple[bool, str]:
+    return validate_public_http_url(url)
+
+
 def inspect_job_posting(
     url: str,
     allow_partial: bool = False,
     cancel_check: Callable[[], None] | None = None,
     require_live: bool = False,
+    inline_details: dict | None = None,
+    search_credentials: dict[str, str] | None = None,
+    _redirect_depth: int = 0,
 ) -> dict:
     """Return extracted details together with a privacy-safe outcome classification."""
     _cancellation_checkpoint(cancel_check)
@@ -1567,7 +1666,21 @@ def inspect_job_posting(
     if not is_public:
         return _job_fetch_outcome("unsafe_url", reason=reason)
 
-    if provider_for_url(canonical_url) in {"weworkremotely", "jobicy"}:
+    if isinstance(inline_details, dict) and inline_details and not require_live:
+        import ats_detail_extractors as extractors
+
+        if extractors.structured_posting_expired(inline_details, canonical_url):
+            return _job_fetch_outcome("stale", reason="The posting's explicit expiration timestamp has passed.")
+        candidate_inline = {
+            **inline_details,
+            "url": canonicalize_job_url(str(inline_details.get("url") or canonical_url)) or canonical_url,
+        }
+        if is_useful_job_details(candidate_inline):
+            return _job_fetch_outcome("ok", _bounded_job_details(candidate_inline))
+
+    provider = provider_for_url(canonical_url)
+
+    if provider in {"weworkremotely", "jobicy"}:
         from public_job_feeds import details_for_url, canonical_url as feed_url
         if not feed_url(url):
             return _job_fetch_outcome("unsafe_url", reason="Unsupported public-feed listing URL.")
@@ -1596,7 +1709,7 @@ def inspect_job_posting(
             return _job_fetch_outcome("format_drift", reason="The public feed did not supply complete posting details.")
         return _job_fetch_outcome("ok", details)
 
-    if provider_for_url(canonical_url) == "lever":
+    if provider == "lever":
         api_outcome = _lever_posting_from_api(canonical_url)
         _cancellation_checkpoint(cancel_check)
         if api_outcome["status"] != "api_unavailable":
@@ -1611,6 +1724,122 @@ def inspect_job_posting(
         outcome = _job_fetch_outcome(status, details, reason)
         outcome["used_browser_fallback"] = True
         return outcome
+
+    if provider == "adzuna" and _redirect_depth == 0:
+        import ats_detail_extractors as extractors
+
+        try:
+            raw_bytes, final_url = extractors._http_get_bytes(
+                canonical_url,
+                headers={"Accept": "text/html,application/xhtml+xml"},
+                follow_redirects=True,
+                cancel_check=cancel_check,
+                url_validator=_validate_public_url_tuple,
+            )
+            _cancellation_checkpoint(cancel_check)
+            resolved_url = canonicalize_job_url(final_url) or canonical_url
+            if provider_for_url(resolved_url) not in {"adzuna", "unknown"}:
+                return inspect_job_posting(
+                    resolved_url,
+                    allow_partial=allow_partial,
+                    cancel_check=cancel_check,
+                    require_live=require_live,
+                    search_credentials=search_credentials,
+                    _redirect_depth=1,
+                )
+            partner_outcome = extractors.extract_partner_meta_or_jsonld(
+                raw_bytes.decode("utf-8", errors="replace"),
+                resolved_url,
+            )
+            if partner_outcome["status"] in {"stale", "access_challenge"} or (
+                partner_outcome["status"] == "ok"
+                and not partner_outcome.get("details", {}).get("is_snippet_only")
+            ):
+                return partner_outcome
+            if allow_partial and any(partner_outcome.get("details", {}).get(k) for k in ("title", "company", "description")):
+                return _job_fetch_outcome("partial", partner_outcome["details"], partner_outcome.get("reason", ""))
+        except OperationCancelled:
+            raise
+        except urllib.error.HTTPError as exc:
+            if exc.code in {404, 410}:
+                return _job_fetch_outcome("stale", reason="Adzuna reports this posting is no longer available.")
+        except (OSError, TimeoutError, urllib.error.URLError, ValueError, OverflowError):
+            pass
+
+    if provider in _API_FIRST_PROVIDERS:
+        import ats_detail_extractors as extractors
+
+        effective_creds = search_credentials
+        if provider == "usajobs" and effective_creds is None:
+            effective_creds = config.get_search_provider_credentials()
+        api_outcome = extractors.extract_ats_detail(
+            canonical_url,
+            provider=provider,
+            cancel_check=cancel_check,
+            validator=_validate_public_url_tuple,
+            credentials=effective_creds,
+        )
+        _cancellation_checkpoint(cancel_check)
+        if api_outcome["status"] in {"ok", "stale", "access_challenge"}:
+            return api_outcome
+        browser_diagnostic = {}
+        details = _scrape_job_details_browser(canonical_url, allow_partial, browser_diagnostic)
+        _cancellation_checkpoint(cancel_check)
+        status = browser_diagnostic.get("status", "provider_error")
+        if not details and allow_partial and any(api_outcome.get("details", {}).get(k) for k in ("title", "company", "description")):
+            details = api_outcome["details"]
+            status = "partial"
+        reason = browser_diagnostic.get("reason") or api_outcome.get("reason", "")
+        outcome = _job_fetch_outcome(status, details, reason)
+        outcome["used_browser_fallback"] = True
+        return outcome
+
+    if provider in _PARTNER_HTML_PROVIDERS:
+        import ats_detail_extractors as extractors
+
+        partial_candidate = {}
+        try:
+            raw_bytes, final_url = extractors._http_get_bytes(
+                canonical_url,
+                headers={"Accept": "text/html,application/xhtml+xml"},
+                follow_redirects=True,
+                cancel_check=cancel_check,
+                url_validator=_validate_public_url_tuple,
+            )
+            _cancellation_checkpoint(cancel_check)
+            resolved_url = canonicalize_job_url(final_url) or canonical_url
+            partner_outcome = extractors.extract_partner_meta_or_jsonld(
+                raw_bytes.decode("utf-8", errors="replace"),
+                resolved_url,
+            )
+            if partner_outcome["status"] in {"stale", "access_challenge"} or (
+                partner_outcome["status"] == "ok"
+                and not partner_outcome.get("details", {}).get("is_snippet_only")
+            ):
+                return partner_outcome
+            partial_candidate = partner_outcome.get("details") or {}
+        except OperationCancelled:
+            raise
+        except urllib.error.HTTPError as exc:
+            if exc.code in {404, 410}:
+                return _job_fetch_outcome("stale", reason="The source reports this posting is no longer available.")
+            if exc.code in {401, 403, 429}:
+                return _job_fetch_outcome("access_challenge", reason=f"The source returned HTTP {exc.code} and blocked automated reading.")
+        except (OSError, TimeoutError, urllib.error.URLError, ValueError, OverflowError):
+            pass
+
+        browser_diagnostic = {}
+        details = _scrape_job_details_browser(canonical_url, allow_partial, browser_diagnostic)
+        _cancellation_checkpoint(cancel_check)
+        status = browser_diagnostic.get("status", "provider_error")
+        if not details and allow_partial and any(partial_candidate.get(k) for k in ("title", "company", "description")):
+            details = partial_candidate
+            status = "partial"
+        return _job_fetch_outcome(
+            status,
+            details,
+            browser_diagnostic.get("reason", "Browser extraction did not complete."),
+        )
 
     browser_diagnostic = {}
     details = _scrape_job_details_browser(canonical_url, allow_partial, browser_diagnostic)
@@ -1637,10 +1866,13 @@ def _search_completion(
     save_failures: int = 0,
     scored: int | None = None,
     meeting_minimum: int | None = None,
+    extra_counts: dict[str, int] | None = None,
+    zero_result_outcome: dict | None = None,
+    existing_catalog_hits: int = 0,
 ) -> dict:
     """Classify useful work separately from discovery and posting failures."""
     totals = lambda key: sum(item.get(key, 0) for item in provider_health.values())
-    known = totals("skipped_active") + totals("skipped_archived")
+    known = totals("skipped_active") + totals("skipped_archived") + max(0, int(existing_catalog_hits))
     suppressed = totals("skipped_suppressed")
     stale = sum(item.get("rejection_reasons", {}).get("stale", 0) for item in provider_health.values())
     detail_errors = sum(
@@ -1672,7 +1904,7 @@ def _search_completion(
         outcome = "partial_results"
         success = True
     else:
-        outcome = "matches_saved" if saved else "no_new_matches" if discovered else "no_results"
+        outcome = "matches_saved" if saved else "no_new_matches" if (discovered or known or suppressed) else "no_results"
         success = True
     counts = {
         "discovered": discovered, "inspected": inspected,
@@ -1684,6 +1916,10 @@ def _search_completion(
         # A match can qualify but already exist by insertion time, or fail to
         # save. Neither case is a rejection by the minimum match threshold.
         counts["filtered"] = suppressed + stale + query_filtered + max(0, scored - meeting_minimum)
+    if isinstance(extra_counts, dict):
+        for name in ("hard_filtered", "below_minimum", "scoring_errors", "deterministic_scored", "dedup_merged", "uncertain_duplicates"):
+            if type(extra_counts.get(name)) is int:
+                counts[name] = extra_counts[name]
     result = {
         "success": success, "partial": outcome == "partial_results",
         "jobs_added": saved, "error": ai_error, "failure_code": ai_error_code,
@@ -1708,6 +1944,8 @@ def _search_completion(
         result["minimum_match_score"] = MIN_MATCH_SCORE
     if outcome is not None:
         result["outcome"] = outcome
+    if isinstance(zero_result_outcome, dict):
+        result["zero_result_outcome"] = zero_result_outcome
     for health in provider_health.values():
         if '_role_filter' in health:
             result['role_filter'] = health['_role_filter']
@@ -1724,20 +1962,45 @@ def run_job_search_and_matching(
     progress_update: Callable[[str, int, int | None], None] | None = None,
     serper_api_key: str | None = None,
     reserve_search_request: Callable[[], bool] | None = None,
+    *,
+    search_scope: str = "title",
+    expand_metro: bool = False,
+    remote_only: bool = False,
+    search_credentials: dict[str, str] | None = None,
+    cursor_store: Any | None = None,
+    discovery_mode: str | None = None,
 ) -> dict:
     """
     Coordinates the entire job search pipeline: retrieves the resume,
     calculates/suggests keywords if undefined, searches job boards in parallel,
-    scrapes detailed job profiles, performs batch AI matching, and stores
-    results through the configured owner-scoped repositories.
-    
-    Args:
-        keywords (str): The keywords to search for. If empty, uses cached resume-suggested keywords.
-        location (str, optional): Semicolon-separated list of target locations. Defaults to "".
-        
-    Returns:
-        dict: A dictionary containing success status and number of new jobs matched.
+    scrapes detailed job profiles, performs batch AI (or keyless deterministic)
+    matching, and stores results through the configured owner-scoped repositories.
     """
+    from role_queries import decode_search_options, execution_titles
+
+    try:
+        unwrapped_keywords, decoded_options = decode_search_options(keywords or "")
+    except ValueError as exc:
+        return {"success": False, "failure_code": "keywords_unavailable",
+                "error": str(exc), "jobs_added": 0, "provider_alerts": []}
+
+    if search_scope == "title" and decoded_options["search_scope"] != "title":
+        search_scope = decoded_options["search_scope"]
+    if not expand_metro and decoded_options["expand_metro"]:
+        expand_metro = True
+    if not remote_only and decoded_options["remote_only"]:
+        remote_only = True
+    if search_scope not in ("title", "title_and_duties"):
+        return {"success": False, "failure_code": "keywords_unavailable",
+                "error": "Search scope must be title or title_and_duties.",
+                "jobs_added": 0, "provider_alerts": []}
+
+    effective_mode = discovery_mode if discovery_mode in config.VALID_DISCOVERY_MODES else config.get_discovery_mode()
+    expanded_enabled = (
+        effective_mode == "expanded"
+        or (effective_mode == "hybrid_feeds" and config.is_expanded_sources_enabled())
+    )
+
     # 1. Fetch the user's base resume through one short repository operation.
     if profile_repository is None:
         from profile_repository import runtime_profile_repository
@@ -1761,21 +2024,20 @@ def run_job_search_and_matching(
     profile = profile_repository.get_profile()
     if not profile or not profile["base_resume_text"]:
         return {"error": "Profile or base resume text is missing. Please setup your profile first."}
-        
+
     resume_text = profile["base_resume_text"]
     ai_settings = settings_from_profile(profile)
     api_key = ai_settings.api_key
-    
+
     # 2. Determine search terms
     report_progress("preparing_keywords", 0, 1)
     search_keywords = []
-    from role_queries import execution_titles
     try:
-        manual_titles = execution_titles(keywords or "")
+        manual_titles = execution_titles(unwrapped_keywords or "")
     except ValueError as exc:
         return {"success": False, "failure_code": "keywords_unavailable",
                 "error": str(exc), "jobs_added": 0, "provider_alerts": []}
-    stripped_kw = keywords.strip() if keywords else ""
+    stripped_kw = unwrapped_keywords.strip() if unwrapped_keywords else ""
     if not stripped_kw or stripped_kw.lower() == "undefined":
         # Check database cache first
         cached_kw = profile["suggested_keywords"]
@@ -1791,6 +2053,9 @@ def run_job_search_and_matching(
                 ai_model=ai_settings.model,
             )
             check_cancelled()
+            if not search_keywords and expanded_enabled and not (api_key or "").strip():
+                from profile_matcher import extract_deterministic_search_titles
+                search_keywords = extract_deterministic_search_titles(profile)
             # Cache only when another request has not already populated it.
             if search_keywords:
                 profile_repository.cache_suggested_keywords_if_empty(
@@ -1812,7 +2077,12 @@ def run_job_search_and_matching(
                 "error": "Search keywords could not be prepared. Enter a job title and try again.",
                 "jobs_added": 0, "provider_alerts": []}
     report_progress("preparing_keywords", 1, 1)
-        
+
+    profile_signals = None
+    if expanded_enabled:
+        from profile_matcher import extract_candidate_profile_signals
+        profile_signals = extract_candidate_profile_signals(profile)
+
     # 3. Parse locations (supports multiple semicolon or comma separated locations)
     locs = []
     if location:
@@ -1828,18 +2098,31 @@ def run_job_search_and_matching(
                     merged_parts.append(part)
             locs = merged_parts
     if not locs:
-        locs = [""]
-    locs, locations_limited = bounded_terms(locs, MAX_LOCATIONS) if location else ([""], False)
+        locs = ["remote"] if remote_only else [""]
+    locs, locations_limited = bounded_terms(locs, MAX_LOCATIONS) if (location or remote_only) else ([""], False)
     if not locs:
         return {"success": False, "failure_code": "keywords_unavailable",
                 "error": "Enter a shorter search location and try again.", "jobs_added": 0}
 
+    from candidate_filters import expand_metro_locations
+    expanded_locs = expand_metro_locations(locs, expand_metro=expand_metro) if expand_metro else list(locs)
+
     search_providers = list(PROVIDER_DOMAINS)
-    if config.get_discovery_mode() == "hybrid_feeds":
+    if effective_mode in {"hybrid_feeds", "expanded"}:
         from public_job_feeds import PROVIDERS
-        search_providers.extend(PROVIDERS)
-        from additional_sources import ENABLED
-        search_providers.extend(ENABLED)
+        for prov in PROVIDERS:
+            if prov not in search_providers:
+                search_providers.append(prov)
+        from additional_sources import enabled_providers
+        for prov in enabled_providers():
+            if prov not in search_providers:
+                search_providers.append(prov)
+    if expanded_enabled:
+        from expanded_sources import EXPANDED_PROVIDER_ORDER
+        for prov in EXPANDED_PROVIDER_ORDER:
+            if prov not in search_providers:
+                search_providers.append(prov)
+
     provider_health = {
         provider: {
             "raw_candidates": 0, "valid_discovered": 0, "new_candidates": 0,
@@ -1858,12 +2141,19 @@ def run_job_search_and_matching(
         for provider in search_providers
     }
 
-    # 4. Search Yahoo for matching Greenhouse/Lever postings
+    # 4. Search sources
     from search_review import role_filter, record_rejection
-    effective_filter = role_filter(search_keywords, 'resume_suggested' if not stripped_kw or stripped_kw.lower() == 'undefined' else 'manual')
+    effective_filter = role_filter(
+        search_keywords,
+        'resume_suggested' if not stripped_kw or stripped_kw.lower() == 'undefined' else 'manual',
+        search_scope=search_scope if expanded_enabled or search_scope != "title" else None,
+        expand_metro=expand_metro if (expanded_enabled or expand_metro) else None,
+        expanded_locations=expanded_locs if expand_metro else None,
+    )
     for health in provider_health.values():
         health['_role_filter'] = effective_filter
     results = []
+    raw_collected = []
     seen_urls = set()
     provider_candidate_counts = {provider: 0 for provider in search_providers}
     source_total = len(search_keywords) * len(locs)
@@ -1874,27 +2164,102 @@ def run_job_search_and_matching(
     if keywords_limited or locations_limited:
         for item in provider_health.values():
             item["partial_results"]["planning_limits"] = 1
-    if config.get_discovery_mode() == "hybrid_feeds":
+
+    def _collect_item(item: dict) -> None:
+        if expanded_enabled:
+            raw_collected.append(item)
+        else:
+            _append_candidate_with_budget(
+                item, results, seen_urls, provider_candidate_counts, provider_health
+            )
+
+    if effective_mode in {"hybrid_feeds", "expanded"}:
         from additional_sources import collect as collect_additional_sources
         for item in collect_additional_sources(search_keywords, locs, provider_health, check_cancelled):
             check_cancelled()
-            _append_candidate_with_budget(item, results, seen_urls, provider_candidate_counts, provider_health)
+            _collect_item(item)
         from public_job_feeds import collect as collect_public_feeds
         for item in collect_public_feeds(search_keywords, locs, provider_health, check_cancelled):
             check_cancelled()
-            _append_candidate_with_budget(item, results, seen_urls, provider_candidate_counts, provider_health)
+            _collect_item(item)
         from discovery_sources import collect
         for item in collect(search_keywords, locs, provider_health, check_cancelled,
                             api_key=serper_api_key, reserve=reserve_search_request,
                             feeds_only=not bool(serper_api_key and reserve_search_request),
-                            managed_successes=managed_successes):
+                            managed_successes=managed_successes,
+                            **({"expand_metro": True} if expand_metro else {})):
             check_cancelled()
-            _append_candidate_with_budget(item, results, seen_urls, provider_candidate_counts, provider_health)
+            _collect_item(item)
+
+    if expanded_enabled:
+        from expanded_sources import collect_expanded_sources
+
+        # Preload cursors on coordinating main thread so worker threads never open SQLite.
+        active_cursor_store = cursor_store
+        preloaded_cursors: dict[str, dict[str, Any]] | None = None
+        initial_cursors: dict[str, dict[str, Any]] = {}
+        get_cursor_fn = getattr(job_repository, "get_cursor", None)
+        set_cursor_fn = getattr(job_repository, "set_cursor", None)
+        if active_cursor_store is None:
+            preloaded_cursors = {}
+            cursor_keys = ["themuse", "usajobs", "adzuna"]
+            try:
+                import employer_registry
+
+                for board_entry in employer_registry.load_employer_boards():
+                    if (
+                        board_entry.get("provider") == "workday"
+                        and board_entry.get("board")
+                        and board_entry.get("site")
+                    ):
+                        cursor_keys.append(
+                            f"workday:{board_entry['board']}:{board_entry['site']}"
+                        )
+            except Exception:
+                pass
+            if callable(get_cursor_fn):
+                for c_key in dict.fromkeys(cursor_keys):
+                    try:
+                        c_val = get_cursor_fn(c_key)
+                        if isinstance(c_val, dict):
+                            preloaded_cursors[c_key] = dict(c_val)
+                    except Exception:
+                        pass
+            initial_cursors = {k: dict(v) for k, v in preloaded_cursors.items()}
+            active_cursor_store = preloaded_cursors
+
+        expanded_items = collect_expanded_sources(
+            search_keywords,
+            locs,
+            provider_health,
+            check_cancelled,
+            credentials=search_credentials,
+            cursor_store=active_cursor_store,
+            search_scope=search_scope,
+            expand_metro=expand_metro,
+        )
+        check_cancelled()
+        if preloaded_cursors is not None and callable(set_cursor_fn):
+            for c_key, c_val in preloaded_cursors.items():
+                if (
+                    isinstance(c_val, dict)
+                    and type(c_val.get("last_cursor_page")) is int
+                    and c_val != initial_cursors.get(c_key)
+                ):
+                    try:
+                        set_cursor_fn(
+                            c_key,
+                            c_val["last_cursor_page"],
+                            str(c_val.get("last_seen_published_at") or ""),
+                        )
+                    except Exception:
+                        pass
+        for item in expanded_items:
+            check_cancelled()
+            _collect_item(item)
+
     for kw, loc in ((kw, loc) for kw in search_keywords for loc in locs):
         check_cancelled()
-        # A validated managed response (including empty or a full page) is the
-        # primary discovery result. Legacy search remains the fallback for each
-        # failed or unattempted pair after the managed circuit breaker opens.
         kw_results = [] if (kw, loc) in managed_successes else search_yahoo_jobs(
             kw,
             loc,
@@ -1904,14 +2269,11 @@ def run_job_search_and_matching(
         check_cancelled()
         for item in kw_results:
             check_cancelled()
-            _append_candidate_with_budget(
-                item, results, seen_urls, provider_candidate_counts, provider_health
-            )
+            _collect_item(item)
         source_completed += 1
         report_progress("searching_sources", source_completed, source_total)
-    
-    # 4. Inspect, analyze, and commit bounded chunks. Completed chunks remain
-    # useful if a later provider call fails or the user stops the search.
+
+    # 5. Catalog context, cross-source deduplication & pre-AI prioritization
     pending_jobs = []
     catalog_context = job_repository.search_catalog_context()
     known_urls = catalog_context["known_status_by_url"]
@@ -1919,9 +2281,102 @@ def run_job_search_and_matching(
     from job_suppressions import job_url_fingerprint
     scoring_urls = set()
 
+    extra_counts: dict[str, int] = {
+        "hard_filtered": 0,
+        "below_minimum": 0,
+        "scoring_errors": 0,
+        "deterministic_scored": 0,
+        "dedup_merged": 0,
+        "uncertain_duplicates": 0,
+    }
+    provenance_by_url: dict[str, dict[str, Any]] = {}
+    upsert_prov_fn = getattr(job_repository, "upsert_job_provenance", None)
+    existing_catalog_hits = 0
+
+    if expanded_enabled:
+        from profile_matcher import consolidate_cross_source_duplicates, pre_ai_priority_key
+
+        existing_jobs_for_dedup: list[dict] = []
+        list_jobs_fn = getattr(job_repository, "list_jobs", None)
+        if callable(list_jobs_fn):
+            try:
+                loaded_jobs = list_jobs_fn(True)
+                if isinstance(loaded_jobs, list):
+                    existing_jobs_for_dedup = [row for row in loaded_jobs if isinstance(row, dict)]
+            except Exception:
+                existing_jobs_for_dedup = []
+        if not existing_jobs_for_dedup and known_urls:
+            existing_jobs_for_dedup = [
+                {"url": u, "status": status} for u, status in known_urls.items()
+            ]
+
+        consolidated, dedup_stats = consolidate_cross_source_duplicates(
+            raw_collected,
+            existing_jobs_for_dedup,
+        )
+        extra_counts["dedup_merged"] = int(dedup_stats.get("dedup_merged") or 0)
+        extra_counts["uncertain_duplicates"] = int(dedup_stats.get("uncertain_duplicates") or 0)
+        for hit in (dedup_stats.get("existing_hit_records") or ()):
+            if not isinstance(hit, dict):
+                continue
+            hit_url = canonicalize_job_url(str(hit.get("url") or ""))
+            prov = str(hit.get("source") or "").strip().lower()
+            if prov not in provider_health and hit_url:
+                prov = _health_provider_for_candidate(hit_url, hit, provider_health)
+            if hit_url and job_url_fingerprint(hit_url) in suppressed_fingerprints:
+                counter = "skipped_suppressed"
+            elif str(hit.get("status") or "").strip().lower() == "archived":
+                counter = "skipped_archived"
+            else:
+                counter = "skipped_active"
+            if prov in provider_health:
+                provider_health[prov][counter] = provider_health[prov].get(counter, 0) + 1
+            else:
+                existing_catalog_hits += 1
+        if dedup_stats.get("existing_provenance_updates") and callable(upsert_prov_fn):
+            try:
+                upsert_prov_fn(dedup_stats["existing_provenance_updates"])
+            except Exception:
+                pass
+
+        for cand in consolidated:
+            c_url = canonicalize_job_url(cand.get("url", ""))
+            if c_url and isinstance(cand.get("provenance"), dict):
+                provenance_by_url[c_url] = {
+                    **cand["provenance"],
+                    "posted_at": cand.get("posted_at", ""),
+                    "expires_at": cand.get("expires_at", ""),
+                }
+
+        # Stable pre-AI priority sort only when candidates exceed batch/provider caps.
+        per_prov_estimate: dict[str, int] = {}
+        exceeds_caps = len(consolidated) > MATCH_BATCH_SIZE
+        if not exceeds_caps:
+            for cand in consolidated:
+                p = _health_provider_for_candidate(cand.get("url", ""), cand, provider_health)
+                per_prov_estimate[p] = per_prov_estimate.get(p, 0) + 1
+                if per_prov_estimate[p] > MAX_PROVIDER_CANDIDATES:
+                    exceeds_caps = True
+                    break
+        if exceeds_caps:
+            prio_prefs = {
+                "target_roles": search_keywords,
+                "locations": locs,
+                "expand_metro": expand_metro,
+            }
+            consolidated = sorted(
+                consolidated,
+                key=lambda c: pre_ai_priority_key(c, profile_signals, prio_prefs),
+                reverse=True,
+            )
+
+        for item in consolidated:
+            check_cancelled()
+            _append_candidate_with_budget(
+                item, results, seen_urls, provider_candidate_counts, provider_health
+            )
+
     def skip_catalog_or_scoring_url(candidate_url: str, provider: str) -> bool:
-        # Recheck the resolved URL too: discovery aliases may converge on a
-        # saved, deleted or already queued posting after detail extraction.
         candidate_url = canonicalize_job_url(candidate_url)
         if job_url_fingerprint(candidate_url) in suppressed_fingerprints:
             counter = 'skipped_suppressed'
@@ -1947,6 +2402,43 @@ def run_job_search_and_matching(
     ai_error_code = None
     report_progress("inspecting_postings", inspected_count, len(results))
 
+    def _persist_job_provenance(job: dict, score_source: str) -> None:
+        if not expanded_enabled or not callable(upsert_prov_fn):
+            return
+        from profile_matcher import freshness_metadata, score_job_against_profile
+
+        canon = canonicalize_job_url(job["url"]) or job["url"]
+        stored_prov = provenance_by_url.get(canon, {})
+        prefs = {
+            "target_roles": search_keywords,
+            "locations": locs,
+            "expand_metro": expand_metro,
+            "remote_only": remote_only,
+            "search_scope": search_scope,
+        }
+        merged_job = {
+            **job,
+            "posted_at": stored_prov.get("posted_at") or job.get("posted_at", ""),
+            "expires_at": stored_prov.get("expires_at") or job.get("expires_at", ""),
+        }
+        fit = score_job_against_profile(merged_job, profile_signals, prefs)
+        fit["score_source"] = score_source
+        fresh = freshness_metadata(merged_job)
+        try:
+            upsert_prov_fn({
+                "url": canon,
+                "requisition_id": stored_prov.get("requisition_id", ""),
+                "primary_source": stored_prov.get("primary_source") or job.get("source") or provider_for_url(canon),
+                "also_seen_on": stored_prov.get("also_seen_on", []),
+                "first_seen_at": stored_prov.get("first_seen_at", ""),
+                "last_seen_at": stored_prov.get("last_seen_at", ""),
+                "uncertain_duplicate": bool(stored_prov.get("uncertain_duplicate", False)),
+                "fit_breakdown": fit,
+                "freshness": fresh,
+            })
+        except Exception:
+            pass
+
     def process_pending_jobs() -> bool:
         nonlocal analyzed_count, saved_count, matches_added, ai_error, ai_error_code, save_failures
         nonlocal scored_count, meeting_minimum_count
@@ -1955,6 +2447,73 @@ def run_job_search_and_matching(
         batch = list(pending_jobs)
         pending_jobs.clear()
         report_progress("analyzing_matches", analyzed_count, len(results))
+
+        use_deterministic_only = expanded_enabled and not (api_key or "").strip()
+        if use_deterministic_only:
+            from profile_matcher import score_job_against_profile
+
+            prefs = {
+                "target_roles": search_keywords,
+                "locations": locs,
+                "expand_metro": expand_metro,
+                "remote_only": remote_only,
+                "search_scope": search_scope,
+            }
+            analyzed_count += len(batch)
+            report_progress("analyzing_matches", analyzed_count, len(results))
+            report_progress("saving_matches", saved_count, len(results))
+            for job in batch:
+                check_cancelled()
+                canon = canonicalize_job_url(job["url"]) or job["url"]
+                stored_prov = provenance_by_url.get(canon, {})
+                merged_job = {
+                    **job,
+                    "posted_at": stored_prov.get("posted_at") or job.get("posted_at", ""),
+                    "expires_at": stored_prov.get("expires_at") or job.get("expires_at", ""),
+                }
+                fit = score_job_against_profile(merged_job, profile_signals, prefs)
+                score = max(0, min(100, int(fit["deterministic_score"])))
+                matched_str = ", ".join(fit["matched_skills"][:5]) or "role & location criteria"
+                analysis = (
+                    f"Deterministic profile match (AI key not configured): "
+                    f"{score}/100 (skills: {matched_str}; freshness: {fit['freshness_label']})."
+                )
+                if fit["dealbreakers"]:
+                    analysis += f" Potential dealbreakers: {', '.join(fit['dealbreakers'])}."
+                scored_count += 1
+                extra_counts["deterministic_scored"] += 1
+                if score >= MIN_MATCH_SCORE:
+                    meeting_minimum_count += 1
+                    try:
+                        created = job_repository.create_job_if_available(
+                            title=job["title"],
+                            company=job["company"],
+                            description=job["description"],
+                            url=job["url"],
+                            match_score=score,
+                            match_analysis=analysis,
+                            date_found=date.today(),
+                            location=job.get("location", ""),
+                            work_arrangement=job.get("work_arrangement", ""),
+                            employment_type=job.get("employment_type", ""),
+                            compensation=job.get("compensation", ""),
+                            source=job.get("source", provider_for_url(job["url"])),
+                            last_checked_at=datetime.now(timezone.utc),
+                        )
+                        if created["outcome"] == "created":
+                            matches_added += 1
+                        _persist_job_provenance(job, "deterministic_only")
+                    except OperationCancelled:
+                        raise
+                    except Exception:
+                        save_failures += 1
+                        print(json.dumps({"event": "search_job_save_failed"}), flush=True)
+                else:
+                    extra_counts["below_minimum"] += 1
+                saved_count += 1
+                report_progress("saving_matches", saved_count, len(results))
+            return True
+
         batch_res = None
         for provider_attempt in range(1, MATCH_PROVIDER_MAX_ATTEMPTS + 1):
             try:
@@ -1995,6 +2554,7 @@ def run_job_search_and_matching(
             if not retryable or provider_attempt >= MATCH_PROVIDER_MAX_ATTEMPTS:
                 ai_error = attempt_error
                 ai_error_code = attempt_error_code
+                extra_counts["scoring_errors"] += len(batch)
                 print(json.dumps({
                     "event": "search_match_provider_failed",
                     "provider": normalize_provider(ai_settings.provider),
@@ -2022,6 +2582,7 @@ def run_job_search_and_matching(
             report_progress("analyzing_matches", analyzed_count, len(results))
 
         if not batch_res or not batch_res.get("success"):
+            extra_counts["scoring_errors"] += len(batch)
             return False
 
         batch_results = {
@@ -2045,6 +2606,8 @@ def run_job_search_and_matching(
                     score = -1
                 if score >= 0:
                     scored_count += 1
+                else:
+                    extra_counts["scoring_errors"] += 1
                 if score >= MIN_MATCH_SCORE:
                     meeting_minimum_count += 1
                     try:
@@ -2065,11 +2628,16 @@ def run_job_search_and_matching(
                         )
                         if created["outcome"] == "created":
                             matches_added += 1
+                        _persist_job_provenance(job, "ai_plus_deterministic")
                     except OperationCancelled:
                         raise
                     except Exception:
                         save_failures += 1
                         print(json.dumps({"event": "search_job_save_failed"}), flush=True)
+                elif score >= 0:
+                    extra_counts["below_minimum"] += 1
+            else:
+                extra_counts["scoring_errors"] += 1
             saved_count += 1
             report_progress("saving_matches", saved_count, len(results))
         return True
@@ -2077,12 +2645,17 @@ def run_job_search_and_matching(
     for item in results:
         check_cancelled()
         url = item["url"]
-        provider = provider_for_url(url)
+        provider = _health_provider_for_candidate(url, item, provider_health)
         accepted = False
         if not skip_catalog_or_scoring_url(url, provider):
             if provider in provider_health:
                 provider_health[provider]["new_candidates"] += 1
-            outcome = inspect_job_posting(url, cancel_check=check_cancelled)
+            inspect_kwargs: dict[str, Any] = {"cancel_check": check_cancelled}
+            if item.get("inline_details"):
+                inspect_kwargs["inline_details"] = item["inline_details"]
+            if search_credentials:
+                inspect_kwargs["search_credentials"] = search_credentials
+            outcome = inspect_job_posting(url, **inspect_kwargs)
             check_cancelled()
             job_details = outcome["details"]
             if provider in provider_health and outcome.get("used_browser_fallback"):
@@ -2097,18 +2670,37 @@ def run_job_search_and_matching(
             elif skip_catalog_or_scoring_url(job_details.get('url', url), provider):
                 pass
             else:
+                resolved_url = canonicalize_job_url(job_details.get("url", url)) or url
+                if resolved_url != url and url in provenance_by_url and resolved_url not in provenance_by_url:
+                    provenance_by_url[resolved_url] = provenance_by_url[url]
                 job_details = _supplement_feed_metadata(job_details, item)
-                from candidate_filters import role_matches, detail_location_matches
-                role_ok = not item.get('verify_query') or role_matches(job_details['title'], search_keywords)
-                place_ok = not item.get('verify_query') or detail_location_matches(job_details, locs)
+                from candidate_filters import detail_location_matches, matches_role_scope
+                role_ok = not item.get('verify_query') or matches_role_scope(
+                    job_details, search_keywords, search_scope=search_scope
+                )
+                if remote_only:
+                    is_remote_job = (
+                        job_details.get("work_arrangement") == "remote"
+                        or job_details.get("remote") is True
+                        or detail_location_matches(job_details, ["remote"])
+                    )
+                    place_ok = is_remote_job and (
+                        not locs or locs == [""]
+                        or detail_location_matches(job_details, locs, expand_metro=expand_metro)
+                    )
+                else:
+                    place_ok = not item.get('verify_query') or detail_location_matches(
+                        job_details, locs, expand_metro=expand_metro
+                    )
                 if role_ok and place_ok:
                     pending_jobs.append(_bounded_job_details(job_details))
-                    scoring_urls.add(canonicalize_job_url(job_details.get('url', url)))
+                    scoring_urls.add(resolved_url)
                     accepted = True
                     if provider in provider_health:
                         provider_health[provider]["accepted"] += 1
                 elif provider in provider_health:
                     provider_health[provider]['rejected'] += 1
+                    extra_counts["hard_filtered"] += 1
                     reasons = provider_health[provider]['rejection_reasons']
                     code = 'query_mismatch' if not role_ok else 'eligibility_unknown'
                     reasons[code] = reasons.get(code, 0) + 1
@@ -2120,10 +2712,33 @@ def run_job_search_and_matching(
 
     if ai_error is None:
         process_pending_jobs()
-            
+
     check_cancelled()
+    zero_result_outcome = None
+    if expanded_enabled:
+        from profile_matcher import classify_zero_result_outcome
+
+        known_hits = (
+            sum(item.get("skipped_active", 0) + item.get("skipped_archived", 0) for item in provider_health.values())
+            + existing_catalog_hits
+        )
+        zero_result_outcome = classify_zero_result_outcome(
+            provider_health,
+            discovered=len(results),
+            inspected=inspected_count,
+            accepted=sum(item.get("accepted", 0) for item in provider_health.values()),
+            meeting_minimum=meeting_minimum_count,
+            known=known_hits,
+            locations=locs,
+            expand_metro=expand_metro,
+            search_scope=search_scope,
+        )
+
     return _search_completion(
         provider_health, len(results), inspected_count, analyzed_count,
         matches_added, ai_error, ai_error_code, save_failures,
         scored=scored_count, meeting_minimum=meeting_minimum_count,
+        extra_counts=extra_counts if expanded_enabled else None,
+        zero_result_outcome=zero_result_outcome,
+        existing_catalog_hits=existing_catalog_hits,
     )
