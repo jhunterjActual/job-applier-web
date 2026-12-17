@@ -13,7 +13,10 @@ from fastapi import FastAPI, UploadFile, File, Form, Header, HTTPException, Back
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import FileResponse, RedirectResponse, JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel, Field, model_validator
-from role_queries import encode_titles, title_plan, display_saved_search
+from role_queries import encode_search_options, encode_titles, title_plan, display_saved_search
+from search_review import review_search_plan
+from expanded_sources import get_sources_status_snapshot
+from profile_matcher import extract_candidate_profile_signals, freshness_metadata, score_job_against_profile
 from sqlalchemy.exc import SQLAlchemyError
 from starlette.background import BackgroundTask
 from starlette.concurrency import run_in_threadpool
@@ -80,6 +83,8 @@ from provider_secrets import (
     current_owner_user_id,
     provider_secret_store_kind,
     reset_current_owner_user_id,
+    save_search_provider_secrets,
+    search_provider_secrets_status,
     set_current_owner_user_id,
     update_provider_secrets,
     validate_provider_secret_store_configuration,
@@ -349,6 +354,8 @@ def _secured_response(request: Request, response: Response) -> Response:
         or request.url.path == "/api/maintenance-notice"
         or request.url.path == "/api/account/erasure"
         or request.url.path == "/api/jobs/search/plan"
+        or request.url.path == "/api/sources/status"
+        or request.url.path == "/api/sources/secrets"
     ):
         response.headers["Cache-Control"] = "no-store, max-age=0"
     if request.url.path in PUBLIC_FEEDBACK_FILES:
@@ -678,6 +685,17 @@ class ProfileSecretsUpdate(BaseModel):
     anthropic_api_key: Optional[str] = Field(default=None, max_length=512, repr=False)
     google_maps_api_key: Optional[str] = Field(default=None, max_length=512)
 
+
+class SearchProviderSecretsUpdate(BaseModel):
+    usajobs_api_key: Optional[str] = Field(default=None, max_length=512, repr=False)
+    usajobs_user_agent: Optional[str] = Field(default=None, max_length=256)
+    adzuna_app_id: Optional[str] = Field(default=None, max_length=256)
+    adzuna_app_key: Optional[str] = Field(default=None, max_length=512, repr=False)
+    adzuna_country: Optional[str] = Field(default=None, max_length=16)
+    serpapi_api_key: Optional[str] = Field(default=None, max_length=512, repr=False)
+    brave_search_api_key: Optional[str] = Field(default=None, max_length=512, repr=False)
+    themuse_api_key: Optional[str] = Field(default=None, max_length=512, repr=False)
+
 class SearchRequest(BaseModel):
     keywords: str = Field(max_length=500)
     title_alternatives: bool = False
@@ -686,10 +704,19 @@ class SearchRequest(BaseModel):
     saved_search_name: Optional[str] = Field(default=None, max_length=80)
     saved_search_id: Optional[int] = Field(default=None, gt=0)
     schedule_frequency: Literal["none", "daily", "weekly"] = "none"
+    search_scope: Literal["title", "title_and_duties"] = "title"
+    expand_metro: bool = False
+    remote_only: bool = False
 
     @model_validator(mode="after")
     def validate_title_alternatives(self):
-        encode_titles(self.keywords, self.title_alternatives)
+        encoded = encode_titles(self.keywords, self.title_alternatives)
+        encode_search_options(
+            encoded,
+            search_scope=self.search_scope,
+            expand_metro=self.expand_metro,
+            remote_only=self.remote_only,
+        )
         return self
 
 
@@ -1191,6 +1218,39 @@ def update_profile_secrets(secrets: ProfileSecretsUpdate, request: Request = Non
     }
 
 
+@app.get("/api/sources/status")
+def get_sources_status(request: Request = None) -> list[dict]:
+    """Return safe, non-secret status metadata for every built-in and optional job source."""
+    owner_user_id = getattr(request.state, "local_user_id", None) if request else None
+    secrets_configured = search_provider_secrets_status(
+        owner_user_id=owner_user_id,
+        sqlite_connection_factory=get_db_connection,
+    )
+    return get_sources_status_snapshot(secrets_configured)
+
+
+@app.put("/api/sources/secrets")
+def update_sources_secrets(secrets: SearchProviderSecretsUpdate, request: Request = None) -> dict:
+    """Persist optional search-source credentials and return only boolean configured flags."""
+    owner_user_id = None
+    if provider_secret_store_kind() == SHARED_SECRET_STORE:
+        owner_user_id = getattr(request.state, "local_user_id", None) if request else None
+        if not owner_user_id:
+            raise HTTPException(status_code=401, detail="Authentication required.")
+    try:
+        status = save_search_provider_secrets(
+            secrets.model_dump(exclude_none=True),
+            owner_user_id=owner_user_id,
+            sqlite_connection_factory=get_db_connection,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    return {
+        "success": True,
+        **{f"{provider}_configured": configured for provider, configured in status.items()},
+    }
+
+
 @app.post("/api/profile/ai-provider/validate")
 def validate_ai_provider(
     operation_id: Optional[str] = Header(default=None, alias="X-CareerTrellis-Operation"),
@@ -1376,11 +1436,67 @@ def get_jobs(include_archived: bool = False) -> list[dict]:
     Returns:
         list[dict]: A list of job listing records.
     """
-    jobs = runtime_discovery_repository(
+    repo = runtime_discovery_repository(
         sqlite_connection_factory=get_db_connection
-    ).list_jobs(include_archived)
+    )
+    jobs = repo.list_jobs(include_archived)
+    urls = [
+        canonicalize_job_url(job["url"]) or job["url"]
+        for job in jobs
+        if isinstance(job.get("url"), str) and job.get("url")
+    ]
+    provenance_map: dict = {}
+    profile_signals = None
+    if urls:
+        get_prov_fn = getattr(repo, "get_job_provenance_map", None)
+        if callable(get_prov_fn):
+            try:
+                loaded_prov = get_prov_fn(urls)
+                if isinstance(loaded_prov, dict):
+                    provenance_map = loaded_prov
+            except Exception:
+                provenance_map = {}
+        try:
+            profile = runtime_profile_repository(
+                sqlite_connection_factory=get_db_connection
+            ).get_profile()
+            if profile:
+                profile_signals = extract_candidate_profile_signals(profile)
+        except Exception:
+            profile_signals = None
+
     for job in jobs:
         job["filter_facets"] = derive_job_filter_facets(job)
+        raw_url = job.get("url")
+        if isinstance(raw_url, str) and raw_url:
+            canon_url = canonicalize_job_url(raw_url) or raw_url
+            stored_prov = provenance_map.get(canon_url) or provenance_map.get(raw_url) or {}
+            stored_fresh = stored_prov.get("freshness")
+            fresh = (
+                dict(stored_fresh)
+                if isinstance(stored_fresh, dict) and stored_fresh.get("label")
+                else freshness_metadata(job)
+            )
+            stored_fit = stored_prov.get("fit_breakdown")
+            if isinstance(stored_fit, dict) and "deterministic_score" in stored_fit:
+                fit = dict(stored_fit)
+            else:
+                fit = score_job_against_profile(job, profile_signals)
+                analysis_text = str(job.get("match_analysis") or "")
+                if (
+                    job.get("match_score") is not None
+                    and not analysis_text.startswith("Deterministic profile match (AI key not configured)")
+                ):
+                    fit["score_source"] = "ai_plus_deterministic"
+            job["fit_breakdown"] = fit
+            job["freshness"] = fresh
+            job["provenance"] = {
+                "primary_source": stored_prov.get("primary_source") or job.get("source") or provider_for_url(canon_url),
+                "also_seen_on": stored_prov.get("also_seen_on") if isinstance(stored_prov.get("also_seen_on"), list) else [],
+                "first_seen_at": stored_prov.get("first_seen_at") or job.get("date_found") or "",
+                "last_seen_at": stored_prov.get("last_seen_at") or job.get("last_checked_at") or "",
+                "uncertain_duplicate": bool(stored_prov.get("uncertain_duplicate", False)),
+            }
     return jobs
 
 
@@ -2252,7 +2368,14 @@ def _verify_job_posting(job_id: int, operation: OperationToken) -> dict:
 @app.post("/api/jobs/search/plan")
 def preview_search_titles(req: SearchRequest) -> dict:
     """Preview explicit or cached resume titles without enqueueing or AI calls."""
-    plan = title_plan(req.keywords, req.title_alternatives)
+    plan = title_plan(
+        req.keywords,
+        req.title_alternatives,
+        location=(req.location or "") if req.expand_metro else "",
+        search_scope=req.search_scope,
+        expand_metro=req.expand_metro,
+        remote_only=req.remote_only,
+    )
     if plan['mode'] == 'resume_suggested':
         profile = runtime_profile_repository(sqlite_connection_factory=get_db_connection).get_profile()
         cached = profile['suggested_keywords'] if profile else ''
@@ -2261,7 +2384,7 @@ def preview_search_titles(req: SearchRequest) -> dict:
         from discovery_sources import MAX_KEYWORDS
         plan['max_titles'] = MAX_KEYWORDS
         plan['software_alias'] = any(title.casefold() in ('software engineer', 'software developer') for title in plan['titles'])
-    return plan
+    return review_search_plan(plan)
 
 
 @app.post("/api/jobs/search")
@@ -2291,7 +2414,12 @@ def search_jobs(
         search_run_repository = runtime_search_run_repository(
             sqlite_connection_factory=get_db_connection
         )
-        stored_keywords = encode_titles(req.keywords, req.title_alternatives)
+        stored_keywords = encode_search_options(
+            encode_titles(req.keywords, req.title_alternatives),
+            search_scope=req.search_scope,
+            expand_metro=req.expand_metro,
+            remote_only=req.remote_only,
+        )
         run_id = search_run_repository.enqueue(operation_id, stored_keywords, req.location)
     except SearchRunAlreadyActive:
         return {

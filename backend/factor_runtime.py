@@ -39,7 +39,7 @@ def removal_enabled(enrollment_enabled):
 async def factor_readiness(store,engine):
     evidence=await store._query(engine,READINESS_SQL,mapping=True)
     if (not isinstance(evidence,dict) or set(evidence)!= {'schema','functions_ready','grants_ready'}
-            or evidence['schema'] not in ('20260929_0020','20260929_0021','20261005_0023')
+            or evidence['schema'] not in ('20260929_0020','20260929_0021','20261005_0023','20261026_0024')
             or evidence['functions_ready'] is not True or evidence['grants_ready'] is not True):
         raise ValueError('Factor feature schema is not ready.')
 
@@ -89,7 +89,7 @@ def recovery_enabled(enrollment_enabled):
 async def recovery_readiness(store, engine):
     evidence = await store._query(engine, RECOVERY_READINESS_SQL, mapping=True)
     if (type(evidence) is not dict or set(evidence) != {'schema', 'functions_ready', 'grants_ready'}
-            or evidence['schema'] != '20261005_0023'
+            or evidence['schema'] not in ('20261005_0023', '20261026_0024')
             or evidence['functions_ready'] is not True or evidence['grants_ready'] is not True):
         raise ValueError('Recovery credential schema is not ready.')
 

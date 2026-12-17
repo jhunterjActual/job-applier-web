@@ -288,6 +288,37 @@ def init_db() -> None:
         resolved_at TEXT NOT NULL
     )
     """)
+
+    cursor.execute("""
+    CREATE TABLE IF NOT EXISTS discovery_cursors (
+        provider_key TEXT PRIMARY KEY,
+        last_cursor_page INTEGER NOT NULL DEFAULT 0,
+        last_seen_published_at TEXT NOT NULL DEFAULT '',
+        updated_at TEXT NOT NULL
+    )
+    """)
+
+    cursor.execute("""
+    CREATE TABLE IF NOT EXISTS job_provenance (
+        url TEXT PRIMARY KEY,
+        requisition_id TEXT NOT NULL DEFAULT '',
+        primary_source TEXT NOT NULL DEFAULT '',
+        also_seen_on_json TEXT NOT NULL DEFAULT '[]',
+        first_seen_at TEXT NOT NULL DEFAULT '',
+        last_seen_at TEXT NOT NULL DEFAULT '',
+        uncertain_duplicate INTEGER NOT NULL DEFAULT 0,
+        fit_breakdown_json TEXT NOT NULL DEFAULT '{}',
+        freshness_json TEXT NOT NULL DEFAULT '{}'
+    )
+    """)
+
+    cursor.execute("""
+    CREATE TABLE IF NOT EXISTS search_provider_secrets (
+        provider TEXT PRIMARY KEY,
+        secret_value TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+    )
+    """)
     
     # Check and add suggested_keywords column if it doesn't exist
     _add_column_if_missing(cursor, "profile", "base_resume_text", "TEXT DEFAULT ''")

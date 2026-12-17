@@ -211,6 +211,9 @@ const providerAlerts = document.getElementById("provider-alerts");
 const savedSearchAlerts = document.getElementById("saved-search-alerts");
 const openSourceDiagnosticsBtn = document.getElementById("open-source-diagnostics-btn");
 const sourceDiagnosticsCount = document.getElementById("source-diagnostics-count");
+const openSourceCoverageBtn = document.getElementById("open-source-coverage-btn");
+const sourceCoverageSummaryBadge = document.getElementById("source-coverage-summary-badge");
+const zeroResultRecovery = document.getElementById("zero-result-recovery");
 const openJobImportBtn = document.getElementById("open-job-import-btn");
 const jobImportModal = document.getElementById("job-import-modal");
 const jobImportForm = document.getElementById("job-import-form");
@@ -278,6 +281,15 @@ const suppressionList = document.getElementById("suppression-list");
 const suppressionEmpty = document.getElementById("suppression-empty");
 const clearAllSuppressionsBtn = document.getElementById("clear-all-suppressions-btn");
 const sourceDiagnosticsModal = document.getElementById("source-diagnostics-modal");
+const sourceCoverageModal = document.getElementById("source-coverage-modal");
+const sourceCoverageLoading = document.getElementById("source-coverage-loading");
+const sourceCoverageStatusList = document.getElementById("source-coverage-status-list");
+const searchProviderSecretsForm = document.getElementById("search-provider-secrets-form");
+const saveSearchSecretsBtn = document.getElementById("save-search-secrets-btn");
+const searchSecretsSaveStatus = document.getElementById("search-secrets-save-status");
+const jobMatchDetailsModal = document.getElementById("job-match-details-modal");
+const jobMatchDetailsSubtitle = document.getElementById("job-match-details-subtitle");
+const jobMatchDetailsBody = document.getElementById("job-match-details-body");
 const sourceDiagnosticsList = document.getElementById("source-diagnostics-list");
 const sourceDiagnosticsEmpty = document.getElementById("source-diagnostics-empty");
 const clearSourceDiagnosticsBtn = document.getElementById("clear-source-diagnostics-btn");
@@ -409,7 +421,20 @@ document.addEventListener("DOMContentLoaded", () => {
     bindEvent(restoreBaseResumeVersionBtn, "click", restoreSelectedBaseResumeVersion);
     bindEvent(searchForm, "submit", searchJobs);
     bindEvent(sKeywords, "input", scheduleSearchTitlePlan);
+    bindEvent(sLocation, "input", scheduleSearchTitlePlan);
     bindEvent(document.getElementById("s-title-alternatives"), "change", scheduleSearchTitlePlan);
+    bindEvent(document.getElementById("s-search-scope"), "change", scheduleSearchTitlePlan);
+    bindEvent(document.getElementById("s-expand-metro"), "change", scheduleSearchTitlePlan);
+    bindEvent(document.getElementById("s-remote-only"), "change", scheduleSearchTitlePlan);
+    bindEvent(openSourceCoverageBtn, "click", openSourceCoverageModal);
+    bindEvent(document.getElementById("close-source-coverage-modal"), "click", hideSourceCoverageModal);
+    bindEvent(document.getElementById("close-source-coverage-modal-btn"), "click", hideSourceCoverageModal);
+    bindEvent(document.getElementById("close-job-match-details-modal"), "click", hideJobMatchDetailsModal);
+    bindEvent(document.getElementById("close-job-match-details-modal-btn"), "click", hideJobMatchDetailsModal);
+    bindEvent(searchProviderSecretsForm, "submit", saveSearchProviderSecrets);
+    searchProviderSecretsForm?.querySelectorAll("input")?.forEach(input => {
+        bindEvent(input, "input", updateSearchSecretSaveAvailability);
+    });
     bindEvent(refreshJobsBtn, "click", loadJobs);
     bindEvent(cleanupJobsBtn, "click", showCleanupPreview);
     bindEvent(openJobImportBtn, "click", showJobImportModal);
@@ -492,6 +517,7 @@ document.addEventListener("DOMContentLoaded", () => {
     loadLogs();
     loadApplicationInsights();
     refreshSourceDiagnosticCount();
+    refreshSourceCoverageSummary();
     startSearchStatusPolling();
 });
 
@@ -693,6 +719,8 @@ function setupAccessibleModals() {
         [fullRestoreModal, hideFullRestoreModal],
         [jobImportModal, hideJobImportModal],
         [sourceDiagnosticsModal, hideSourceDiagnostics],
+        [sourceCoverageModal, hideSourceCoverageModal],
+        [jobMatchDetailsModal, hideJobMatchDetailsModal],
         [maintainerReportModal, hideMaintainerReport],
         [cleanupModal, hideCleanupModal],
         [tailorModal, hideTailorModal],
@@ -2720,6 +2748,8 @@ function renderFilteredJobs(revealJobId = null) {
     const order = jobSortOrder?.value || "score_desc";
     jobs.sort((a, b) => order === "company"
         ? String(a.company).localeCompare(String(b.company))
+        : order === "freshness"
+            ? Number(a.freshness?.posted_age_days ?? 99999) - Number(b.freshness?.posted_age_days ?? 99999)
         : order === "newest"
             ? String(b.date_found || "").localeCompare(String(a.date_found || ""))
             : Number(b.match_score ?? -1) - Number(a.match_score ?? -1));
@@ -2766,13 +2796,63 @@ function buildJobRow(job) {
     tr.appendChild(createElement("td", "", String(job.title || "Untitled role")));
 
     const detailsCell = createElement("td", "job-details-cell");
-    const detailParts = [
-        job.location || "Location not listed",
-        [job.work_arrangement, job.employment_type].filter(Boolean).map(value => String(value).replaceAll("_", " ")).join(" · "),
-        job.compensation || "",
-        [{ weworkremotely: "We Work Remotely", jobicy: "Jobicy" }[job.source] || job.source || "unknown source", job.date_found || "date unknown"].join(" · ")
-    ].filter(Boolean);
-    detailParts.forEach(part => detailsCell.appendChild(createElement("span", "", String(part))));
+    const badgeRow = createElement("div", "job-badge-row");
+    const freshBadge = formatFreshnessBadge(job);
+    if (freshBadge) {
+        badgeRow.appendChild(createElement("span", `freshness-badge ${freshBadge.variant}`, freshBadge.text));
+    }
+    const provenance = job.provenance || {};
+    const primarySource = provenance.primary_source || job.source || "unknown source";
+    const alsoSeenOn = Array.isArray(provenance.also_seen_on)
+        ? provenance.also_seen_on.filter(src => src && src !== primarySource)
+        : [];
+    const provenanceText = alsoSeenOn.length
+        ? `${formatSourceLabel(primarySource)} · +${alsoSeenOn.length} source${alsoSeenOn.length === 1 ? "" : "s"}`
+        : formatSourceLabel(primarySource);
+    const provBadge = createElement("span", "provenance-badge", provenanceText);
+    if (alsoSeenOn.length) {
+        provBadge.title = `Also seen on: ${alsoSeenOn.map(formatSourceLabel).join(", ")}`;
+    }
+    badgeRow.appendChild(provBadge);
+    if (provenance.uncertain_duplicate) {
+        const dupBadge = createElement("span", "provenance-badge uncertain-duplicate", "Possible duplicate");
+        dupBadge.title = "Similar title and location appeared on another listing; preserved for your review.";
+        badgeRow.appendChild(dupBadge);
+    }
+    detailsCell.appendChild(badgeRow);
+
+    const arrangementLabel = [job.work_arrangement, job.employment_type]
+        .filter(Boolean)
+        .map(value => String(value).replaceAll("_", " "))
+        .join(" · ");
+    const locationLine = arrangementLabel
+        ? `${job.location || "Location not listed"} · ${arrangementLabel}`
+        : (job.location || "Location not listed");
+    detailsCell.appendChild(createElement("span", "job-location-line", locationLine));
+
+    if (job.compensation) {
+        detailsCell.appendChild(createElement("span", "job-compensation-line", String(job.compensation)));
+    }
+
+    const fit = job.fit_breakdown || {};
+    const matchedSkills = Array.isArray(fit.matched_skills) ? fit.matched_skills : [];
+    const missingReqs = Array.isArray(fit.missing_requirements) ? fit.missing_requirements : [];
+    if (matchedSkills.length) {
+        detailsCell.appendChild(createElement("span", "job-skills-preview", `Matched: ${matchedSkills.slice(0, 4).join(", ")}`));
+    }
+    if (missingReqs.length) {
+        detailsCell.appendChild(createElement("span", "job-gaps-preview", `Missing: ${missingReqs.slice(0, 3).join(", ")}`));
+    }
+
+    const dealbreakers = Array.isArray(fit.dealbreakers) ? fit.dealbreakers : [];
+    if (dealbreakers.length) {
+        const dbRow = createElement("div", "job-dealbreakers-row");
+        dealbreakers.slice(0, 3).forEach(code => {
+            dbRow.appendChild(createElement("span", "dealbreaker-pill", formatDealbreakerLabel(code)));
+        });
+        detailsCell.appendChild(dbRow);
+    }
+
     const requirementSummary = jobRequirementSummary(job);
     if (requirementSummary) {
         detailsCell.appendChild(createElement("span", "job-requirements", requirementSummary));
@@ -2782,8 +2862,13 @@ function buildJobRow(job) {
     const hasScore = job.match_score !== null && job.match_score !== undefined;
     const score = hasScore ? Number(job.match_score) : null;
     const scoreClass = !hasScore ? "unscored" : score >= 80 ? "high" : score >= 50 ? "medium" : "low";
-    const scoreCell = createElement("td");
+    const scoreCell = createElement("td", "job-score-cell");
     scoreCell.appendChild(createElement("span", `match-badge ${scoreClass}`, hasScore ? `${score}%` : "Unscored"));
+    if (hasScore && fit.score_source === "deterministic_only") {
+        scoreCell.appendChild(createElement("span", "score-source-badge offline", "Profile match (offline)"));
+    } else if (hasScore && fit.score_source === "ai_plus_deterministic") {
+        scoreCell.appendChild(createElement("span", "score-source-badge ai", "AI + profile match"));
+    }
     tr.appendChild(scoreCell);
 
     const linkCell = createElement("td");
@@ -2815,6 +2900,7 @@ function buildJobRow(job) {
 
     const actionsCell = createElement("td", "actions-col");
     const actions = createElement("div", "table-actions");
+    actions.appendChild(createActionButton(t("job.action.details"), "fa-solid fa-sliders", "btn btn-secondary btn-sm job-match-details-btn", () => showJobMatchDetails(jobId), "View match breakdown and posting details"));
     if (job.status === "matched") {
         actions.appendChild(createActionButton(t("job.action.tailor"), "fa-solid fa-wand-magic-sparkles", "btn btn-secondary btn-sm", () => tailorResumeForJob(jobId)));
         actions.appendChild(createActionButton(t("job.action.mark_applied"), "fa-solid fa-circle-check", "btn btn-secondary btn-sm", () => openLifecycleEditor(jobId)));
@@ -2833,6 +2919,215 @@ function buildJobRow(job) {
     actionsCell.appendChild(actions);
     tr.appendChild(actionsCell);
     return tr;
+}
+
+const SOURCE_DISPLAY_LABELS = {
+    greenhouse: "Greenhouse",
+    lever: "Lever",
+    ashby: "Ashby",
+    smartrecruiters: "SmartRecruiters",
+    workday: "Workday",
+    remotive: "Remotive",
+    arbeitnow: "Arbeitnow",
+    himalayas: "Himalayas",
+    themuse: "The Muse",
+    weworkremotely: "We Work Remotely",
+    jobicy: "Jobicy",
+    jobaps: "JobAps",
+    usajobs: "USAJOBS",
+    adzuna: "Adzuna",
+    udayton: "Univ. of Dayton",
+    ziprecruiter: "ZipRecruiter",
+    serpapi: "SerpAPI",
+    brave: "Brave Search",
+    serper: "Serper",
+    manual: "Manual Import"
+};
+
+const DEALBREAKER_LABELS = {
+    "clearance_required:ts_sci": "TS/SCI clearance required",
+    "clearance_required:top_secret": "Top Secret clearance required",
+    "clearance_required:secret": "Secret clearance required",
+    "sponsorship:unavailable": "No visa sponsorship",
+    "license_required:registered_nurse": "RN license required",
+    "license_required:cpa": "CPA license required",
+    "license_required:pe": "PE license required"
+};
+
+function formatSourceLabel(source) {
+    const key = String(source || "").trim().toLowerCase();
+    return SOURCE_DISPLAY_LABELS[key] || String(source || "unknown source");
+}
+
+function formatDealbreakerLabel(code) {
+    const key = String(code || "").trim();
+    return DEALBREAKER_LABELS[key] || key.replaceAll(":", " — ").replaceAll("_", " ");
+}
+
+function isClosingSoon(closingAt) {
+    if (!closingAt) return false;
+    const ms = Date.parse(String(closingAt));
+    if (!Number.isFinite(ms)) return false;
+    const diffDays = (ms - Date.now()) / 86400000;
+    return diffDays >= 0 && diffDays <= 7;
+}
+
+function formatFreshnessBadge(job) {
+    const fresh = job?.freshness || {};
+    if (isClosingSoon(fresh.closing_at)) {
+        return { text: "Closing soon", variant: "closing-soon" };
+    }
+    const label = fresh.label || job?.fit_breakdown?.freshness_label || "";
+    if (!label) return null;
+    if (label === "New (<48h)") return { text: label, variant: "new" };
+    if (label === "Recent (<7d)") return { text: label, variant: "recent" };
+    if (label === "Active (<30d)") return { text: label, variant: "active" };
+    return { text: label, variant: "muted" };
+}
+
+function showJobMatchDetails(jobId) {
+    const job = currentJobs.get(Number(jobId));
+    if (!job || !jobMatchDetailsModal || !jobMatchDetailsBody) return;
+    if (jobMatchDetailsSubtitle) {
+        jobMatchDetailsSubtitle.textContent = `${job.company || "Unknown company"} — ${job.title || "Untitled role"}`;
+    }
+    jobMatchDetailsBody.replaceChildren();
+
+    const fit = job.fit_breakdown || {};
+    const fresh = job.freshness || {};
+    const provenance = job.provenance || {};
+    const subScores = fit.sub_scores || {};
+
+    const overview = createElement("div", "match-details-overview");
+    const hasScore = job.match_score !== null && job.match_score !== undefined;
+    const scoreText = hasScore ? `${Number(job.match_score)}%` : "Unscored";
+    const scoreClass = !hasScore ? "unscored" : Number(job.match_score) >= 80 ? "high" : Number(job.match_score) >= 50 ? "medium" : "low";
+    overview.appendChild(createElement("span", `match-badge ${scoreClass}`, scoreText));
+    if (fit.score_source === "deterministic_only") {
+        overview.appendChild(createElement("span", "score-source-badge offline", "Profile match (offline)"));
+    } else if (fit.score_source === "ai_plus_deterministic") {
+        overview.appendChild(createElement("span", "score-source-badge ai", "AI + profile match"));
+    }
+    const freshBadge = formatFreshnessBadge(job);
+    if (freshBadge) {
+        overview.appendChild(createElement("span", `freshness-badge ${freshBadge.variant}`, freshBadge.text));
+    }
+    const parsedUrl = safeHttpUrl(job.url);
+    if (parsedUrl) {
+        const link = createElement("a", "btn btn-secondary btn-sm");
+        link.href = parsedUrl.href;
+        link.target = "_blank";
+        link.rel = "noopener noreferrer";
+        link.append(createElement("i", "fa-solid fa-arrow-up-right-from-square"), document.createTextNode(" Open Posting"));
+        overview.appendChild(link);
+    }
+    jobMatchDetailsBody.appendChild(overview);
+
+    const metaGrid = createElement("dl", "match-details-meta");
+    const addMeta = (label, value) => {
+        if (!value) return;
+        metaGrid.append(createElement("dt", "", label), createElement("dd", "", String(value)));
+    };
+    addMeta("Location", job.location || "Not listed");
+    addMeta("Arrangement", [job.work_arrangement, job.employment_type].filter(Boolean).map(v => String(v).replaceAll("_", " ")).join(" · "));
+    addMeta("Compensation", job.compensation || "Not listed");
+    addMeta("Primary source", formatSourceLabel(provenance.primary_source || job.source || "unknown"));
+    if (Array.isArray(provenance.also_seen_on) && provenance.also_seen_on.length) {
+        addMeta("Also seen on", provenance.also_seen_on.map(formatSourceLabel).join(", "));
+    }
+    addMeta("First seen", provenance.first_seen_at || job.date_found || "Unknown");
+    addMeta("Last seen", provenance.last_seen_at || job.last_checked_at || "");
+    if (fresh.posted_at) addMeta("Posted", fresh.posted_at);
+    if (fresh.closing_at) addMeta("Closing", fresh.closing_at);
+    jobMatchDetailsBody.appendChild(metaGrid);
+
+    if (provenance.uncertain_duplicate) {
+        const dupWarn = createElement("div", "backup-security-notice destructive-notice margin-top-sm");
+        dupWarn.appendChild(createElement("i", "fa-solid fa-triangle-exclamation"));
+        const dupBody = createElement("div");
+        dupBody.appendChild(createElement("strong", "", "Possible duplicate posting"));
+        dupBody.appendChild(createElement("p", "", "Another listing with the same company, title, and location was found with a different requisition ID or URL. Both are kept for your review."));
+        dupWarn.appendChild(dupBody);
+        jobMatchDetailsBody.appendChild(dupWarn);
+    }
+
+    const dealbreakers = Array.isArray(fit.dealbreakers) ? fit.dealbreakers : [];
+    if (dealbreakers.length) {
+        const dbSection = createElement("section", "match-details-section");
+        dbSection.appendChild(createElement("h3", "", "Dealbreaker Alerts"));
+        const dbRow = createElement("div", "job-dealbreakers-row");
+        dealbreakers.forEach(code => dbRow.appendChild(createElement("span", "dealbreaker-pill", formatDealbreakerLabel(code))));
+        dbSection.appendChild(dbRow);
+        jobMatchDetailsBody.appendChild(dbSection);
+    }
+
+    const breakdownSection = createElement("section", "match-details-section");
+    breakdownSection.appendChild(createElement("h3", "", `Profile Fit Breakdown (${Number(fit.deterministic_score ?? 0)} / 100)`));
+    const bars = createElement("div", "subscore-list");
+    [
+        ["Role fit", Number(subScores.role_fit ?? 0), 35],
+        ["Skills overlap", Number(subScores.skills_overlap ?? 0), 30],
+        ["Location / commute", Number(subScores.location_commute ?? 0), 15],
+        ["Freshness", Number(subScores.freshness ?? 0), 10],
+        ["Compensation", Number(subScores.compensation_fit ?? 0), 10]
+    ].forEach(([label, val, max]) => {
+        const row = createElement("div", "subscore-row");
+        const header = createElement("div", "subscore-header");
+        header.append(createElement("span", "", label), createElement("strong", "", `${val} / ${max}`));
+        const track = createElement("div", "subscore-track");
+        const fill = createElement("div", "subscore-fill");
+        fill.style.width = `${Math.max(0, Math.min(100, Math.round((val / max) * 100)))}%`;
+        track.appendChild(fill);
+        row.append(header, track);
+        bars.appendChild(row);
+    });
+    breakdownSection.appendChild(bars);
+    jobMatchDetailsBody.appendChild(breakdownSection);
+
+    const skillsSection = createElement("section", "match-details-section match-skills-columns");
+    const matchedCol = createElement("div");
+    matchedCol.appendChild(createElement("h3", "", "Matched Skills"));
+    const matchedChips = createElement("div", "skill-chip-list");
+    const matchedSkills = Array.isArray(fit.matched_skills) ? fit.matched_skills : [];
+    if (matchedSkills.length) {
+        matchedSkills.forEach(skill => matchedChips.appendChild(createElement("span", "skill-chip matched", String(skill))));
+    } else {
+        matchedChips.appendChild(createElement("span", "text-muted", "None detected"));
+    }
+    matchedCol.appendChild(matchedChips);
+
+    const missingCol = createElement("div");
+    missingCol.appendChild(createElement("h3", "", "Missing Requirements"));
+    const missingChips = createElement("div", "skill-chip-list");
+    const missingSkills = Array.isArray(fit.missing_requirements) ? fit.missing_requirements : [];
+    if (missingSkills.length) {
+        missingSkills.forEach(skill => missingChips.appendChild(createElement("span", "skill-chip missing", String(skill))));
+    } else {
+        missingChips.appendChild(createElement("span", "text-muted", "None detected"));
+    }
+    missingCol.appendChild(missingChips);
+    skillsSection.append(matchedCol, missingCol);
+    jobMatchDetailsBody.appendChild(skillsSection);
+
+    if (job.match_analysis) {
+        const analysisSection = createElement("section", "match-details-section");
+        analysisSection.appendChild(createElement("h3", "", "Match Analysis"));
+        analysisSection.appendChild(createElement("p", "match-details-analysis", String(job.match_analysis)));
+        jobMatchDetailsBody.appendChild(analysisSection);
+    }
+
+    if (job.description) {
+        const descSection = createElement("section", "match-details-section");
+        descSection.appendChild(createElement("h3", "", "Posting Description"));
+        descSection.appendChild(createElement("pre", "job-details-description", String(job.description)));
+        jobMatchDetailsBody.appendChild(descSection);
+    }
+
+    openAccessibleModal(jobMatchDetailsModal, document.getElementById("close-job-match-details-modal"));
+}
+
+function hideJobMatchDetailsModal() {
+    closeAccessibleModal(jobMatchDetailsModal);
 }
 
 async function verifyJobPosting(jobId) {
@@ -2871,6 +3166,9 @@ async function loadSavedSearches() {
         option.dataset.titleAlternatives = String(!!search.title_alternatives);
         option.dataset.location = search.location;
         option.dataset.frequency = search.schedule_frequency || "none";
+        option.dataset.searchScope = search.search_scope || "title";
+        option.dataset.expandMetro = String(!!search.expand_metro);
+        option.dataset.remoteOnly = String(!!search.remote_only);
         savedSearchSelect.appendChild(option);
     });
     deleteSavedSearchBtn.disabled = true;
@@ -2885,6 +3183,12 @@ function selectSavedSearch() {
         document.getElementById("s-title-alternatives").checked = option.dataset.titleAlternatives === "true";
         sLocation.value = option.dataset.location || "";
         savedSearchFrequency.value = option.dataset.frequency || "none";
+        const scopeEl = document.getElementById("s-search-scope");
+        if (scopeEl) scopeEl.checked = option.dataset.searchScope === "title_and_duties";
+        const metroEl = document.getElementById("s-expand-metro");
+        if (metroEl) metroEl.checked = option.dataset.expandMetro === "true";
+        const remoteEl = document.getElementById("s-remote-only");
+        if (remoteEl) remoteEl.checked = option.dataset.remoteOnly === "true";
         void updateSearchTitlePlan();
     }
 }
@@ -3254,14 +3558,37 @@ async function updateSearchTitlePlan() {
     const generation = ++searchTitlePlanGeneration;
     const keywords = sKeywords.value.trim();
     const titleAlternatives = usesTitleAlternatives();
+    const location = sLocation?.value?.trim() || "";
+    const searchScope = document.getElementById("s-search-scope")?.checked ? "title_and_duties" : "title";
+    const expandMetro = !!document.getElementById("s-expand-metro")?.checked;
+    const remoteOnly = !!document.getElementById("s-remote-only")?.checked;
     const output = document.getElementById("search-title-plan");
+    const planBody = { keywords, title_alternatives: titleAlternatives };
+    if (searchScope !== "title") planBody.search_scope = searchScope;
+    if (expandMetro) {
+        planBody.expand_metro = true;
+        if (location) planBody.location = location;
+    }
+    if (remoteOnly) planBody.remote_only = true;
     try {
         const response = await fetch(`${API_URL}/api/jobs/search/plan`, {
             method: "POST", headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ keywords, title_alternatives: titleAlternatives })
+            body: JSON.stringify(planBody)
         });
         const plan = await response.json();
-        if (generation !== searchTitlePlanGeneration || keywords !== sKeywords.value.trim() || titleAlternatives !== usesTitleAlternatives()) return false;
+        const currentScope = document.getElementById("s-search-scope")?.checked ? "title_and_duties" : "title";
+        const currentMetro = !!document.getElementById("s-expand-metro")?.checked;
+        const currentRemote = !!document.getElementById("s-remote-only")?.checked;
+        const currentLocation = sLocation?.value?.trim() || "";
+        if (generation !== searchTitlePlanGeneration
+                || keywords !== sKeywords.value.trim()
+                || titleAlternatives !== usesTitleAlternatives()
+                || location !== currentLocation
+                || searchScope !== currentScope
+                || expandMetro !== currentMetro
+                || remoteOnly !== currentRemote) {
+            return false;
+        }
         if (!response.ok) {
             const detail = Array.isArray(plan.detail) ? plan.detail[0]?.msg : plan.detail;
             if (output) output.textContent = detail || "Check the title alternatives and try again.";
@@ -3271,11 +3598,19 @@ async function updateSearchTitlePlan() {
             if (output) output.textContent = "Enter a job title within 120 characters.";
             return false;
         }
+        const expandedLocations = Array.isArray(plan.expanded_locations) ? plan.expanded_locations : [];
+        const metroText = plan.expand_metro && expandedLocations.length
+            ? ` Metro locations (${expandedLocations.length}): ${expandedLocations.join(", ")}.`
+            : "";
+        const scopeText = plan.search_scope === "title_and_duties"
+            ? " Scope: titles and affirmative job duties."
+            : "";
+        const remoteText = plan.remote_only ? " Filter: remote only." : "";
         if (output) output.textContent = plan.mode === "resume_suggested"
             ? (plan.titles.length
-                ? `Resume-suggested role filter: ${plan.titles.join(" OR ")}. Posting titles must match before AI scoring.${plan.software_alias ? " Software Engineer and Software Developer also match each other." : ""}`
-                : "Resume-suggested titles will be prepared when the search starts and shown in its result. Posting titles must match before AI scoring.")
-            : `Search title alternatives: ${plan.titles.join(" OR ")}. Geography is unchanged.${plan.software_alias ? " Software Engineer and Software Developer also match each other." : ""}`;
+                ? `Resume-suggested role filter: ${plan.titles.join(" OR ")}. Posting titles must match before AI scoring.${plan.software_alias ? " Software Engineer and Software Developer also match each other." : ""}${metroText}${scopeText}${remoteText}`
+                : `Resume-suggested titles will be prepared when the search starts and shown in its result. Posting titles must match before AI scoring.${metroText}${scopeText}${remoteText}`)
+            : `Search title alternatives: ${plan.titles.join(" OR ")}. ${metroText ? metroText.trim() : "Geography is unchanged."}${plan.software_alias ? " Software Engineer and Software Developer also match each other." : ""}${scopeText}${remoteText}`;
         return true;
     } catch (_) {
         if (generation === searchTitlePlanGeneration && output) output.textContent = "Title preview is unavailable. Try again before searching.";
@@ -3291,6 +3626,9 @@ async function searchJobs(e) {
     
     const keywords = sKeywords.value.trim();
     const location = sLocation.value.trim();
+    const searchScope = document.getElementById("s-search-scope")?.checked ? "title_and_duties" : "title";
+    const expandMetro = !!document.getElementById("s-expand-metro")?.checked;
+    const remoteOnly = !!document.getElementById("s-remote-only")?.checked;
     
     const logMsg = keywords 
         ? `Searching for '${keywords}' ${location ? 'in ' + location : ''}...`
@@ -3311,6 +3649,9 @@ async function searchJobs(e) {
                 keywords,
                 title_alternatives: usesTitleAlternatives(),
                 location,
+                search_scope: searchScope,
+                expand_metro: expandMetro,
+                remote_only: remoteOnly,
                 save_search: !!saveSearchCheckbox?.checked,
                 saved_search_name: savedSearchName?.value.trim() || null,
                 saved_search_id: Number(savedSearchSelect?.value) || null,
@@ -3357,6 +3698,9 @@ async function searchJobs(e) {
 }
 
 function renderProviderAlerts(searchResult) {
+    if (typeof renderZeroResultRecovery === "function") {
+        renderZeroResultRecovery(searchResult);
+    }
     if (!providerAlerts) return;
     providerAlerts.replaceChildren();
     const alerts = searchResult?.provider_alerts || [];
@@ -3382,8 +3726,14 @@ function renderProviderAlerts(searchResult) {
     if (completionMessage) providerAlerts.appendChild(createElement("p", "", completionMessage));
     const roleFilter = searchResult?.role_filter;
     if (roleFilter && Array.isArray(roleFilter.titles) && roleFilter.titles.length) {
+        const metroInfo = roleFilter.expand_metro && Array.isArray(roleFilter.expanded_locations) && roleFilter.expanded_locations.length
+            ? ` Metro locations: ${roleFilter.expanded_locations.join(", ")}.`
+            : "";
+        const scopeInfo = roleFilter.search_scope === "title_and_duties"
+            ? " Scope included job duties."
+            : "";
         providerAlerts.appendChild(createElement("p", "search-role-filter",
-            `${roleFilter.mode === "resume_suggested" ? "Resume-suggested" : "Manual"} role filter used: ${roleFilter.titles.join(" OR ")}. Posting titles were checked before AI scoring.`));
+            `${roleFilter.mode === "resume_suggested" ? "Resume-suggested" : "Manual"} role filter used: ${roleFilter.titles.join(" OR ")}. Posting titles were checked before AI scoring.${metroInfo}${scopeInfo}`));
     }
     const counts = searchResult?.counts;
     const validCount = value => Number.isInteger(value) && value >= 0 && value <= 100000;
@@ -3400,6 +3750,20 @@ function renderProviderAlerts(searchResult) {
         if (validCount(counts.saved)) parts.push(`${counts.saved} new jobs saved`);
         summary.textContent = `${parts.join("; ")}.${searchResult.partial || searchResult.success === false ? " Counts reflect only completed work; some results may be missing." : ""}`;
         providerAlerts.appendChild(summary);
+    }
+    const coverageTotals = searchResult?.source_coverage?.totals;
+    if (coverageTotals && validCount(coverageTotals.active_providers)) {
+        const covParts = [
+            `${coverageTotals.active_providers} active source groups`,
+            `${Number(coverageTotals.pages_read || 0)} pages read`
+        ];
+        if (validCount(coverageTotals.dedup_merged) && coverageTotals.dedup_merged > 0) {
+            covParts.push(`${coverageTotals.dedup_merged} cross-source duplicates merged`);
+        }
+        if (validCount(coverageTotals.deterministic_scored) && coverageTotals.deterministic_scored > 0) {
+            covParts.push(`${coverageTotals.deterministic_scored} scored offline`);
+        }
+        providerAlerts.appendChild(createElement("p", "search-source-coverage", `Coverage: ${covParts.join("; ")}.`));
     }
     const sources = searchResult?.source_counts;
     if (sources) {
@@ -3425,7 +3789,7 @@ function renderProviderAlerts(searchResult) {
 
 function dismissProviderAlerts() {
     providerAlerts.hidden = true;
-    openSourceDiagnosticsBtn.focus();
+    if (openSourceDiagnosticsBtn) openSourceDiagnosticsBtn.focus();
 }
 
 const DIAGNOSTIC_CODE_LABELS = {
@@ -3468,6 +3832,265 @@ const DIAGNOSTIC_COUNTER_LABELS = {
     catalog_request_limits: "Employer request or time limits",
     catalog_term_limits: "Employer search term limits"
 };
+
+function renderZeroResultRecovery(searchResult) {
+    if (!zeroResultRecovery) return;
+    zeroResultRecovery.replaceChildren();
+    if (!searchResult || searchResult.cancelled) {
+        zeroResultRecovery.hidden = true;
+        return;
+    }
+    const zro = searchResult.zero_result_outcome;
+    const zroType = String(zro?.classification || zro?.outcome || "").toLowerCase();
+    const savedRaw = searchResult.counts?.saved ?? searchResult.jobs_added;
+    const hasSavedCount = savedRaw !== undefined && savedRaw !== null;
+    const savedCount = hasSavedCount ? Number(savedRaw) : null;
+    const isZeroOutcome = ["sparse_market", "filter_excluded", "source_error"].includes(zroType)
+        || searchResult.outcome === "no_results"
+        || searchResult.outcome === "no_new_matches"
+        || (savedCount === 0 && searchResult.success !== false);
+    if (!isZeroOutcome) {
+        zeroResultRecovery.hidden = true;
+        return;
+    }
+
+    const headings = {
+        sparse_market: "Sparse market or narrow local inventory",
+        filter_excluded: "Postings were excluded by search filters",
+        source_error: "Job sources encountered errors during search"
+    };
+    const defaultReasons = {
+        sparse_market: "Sources responded normally, but few or no active openings matched this market and query.",
+        filter_excluded: "Postings were discovered, but role title or location filters excluded them before scoring.",
+        source_error: "Configured job sources failed or returned unusable responses."
+    };
+
+    const header = createElement("div", "zero-result-recovery-header");
+    const titleWrap = createElement("div");
+    titleWrap.appendChild(createElement("strong", "", headings[zroType] || "No new matching postings were saved"));
+    titleWrap.appendChild(createElement("p", "margin-top-sm", String(zro?.reason_summary || defaultReasons[zroType] || "Try widening your search geography, enabling duty matching, configuring optional sources, or importing a specific posting URL.")));
+    header.appendChild(titleWrap);
+    zeroResultRecovery.appendChild(header);
+
+    const metrics = zro?.metrics;
+    if (metrics && typeof metrics === "object") {
+        const parts = [];
+        if (Number.isFinite(Number(metrics.discovered))) parts.push(`Discovered: ${Number(metrics.discovered)}`);
+        if (Number.isFinite(Number(metrics.role_excluded)) && Number(metrics.role_excluded) > 0) parts.push(`Role excluded: ${Number(metrics.role_excluded)}`);
+        if (Number.isFinite(Number(metrics.location_excluded)) && Number(metrics.location_excluded) > 0) parts.push(`Location excluded: ${Number(metrics.location_excluded)}`);
+        if (Number.isFinite(Number(metrics.source_failures)) && Number(metrics.source_failures) > 0) parts.push(`Source failures: ${Number(metrics.source_failures)}`);
+        if (parts.length) {
+            zeroResultRecovery.appendChild(createElement("p", "zero-result-recovery-metrics", parts.join(" · ")));
+        }
+    }
+
+    const actions = createElement("div", "zero-result-recovery-actions");
+    const expandBtn = createActionButton("Expand metro area", "fa-solid fa-map-location-dot", "btn btn-secondary btn-sm", () => {
+        const checkbox = document.getElementById("s-expand-metro");
+        if (checkbox) checkbox.checked = true;
+        void updateSearchTitlePlan();
+        expandBtn.setAttribute("aria-pressed", "true");
+        announce("Metro area expansion enabled. Review the updated search preview and run Search & Analyze.");
+        document.getElementById("search-jobs-btn")?.focus();
+    });
+    const dutiesBtn = createActionButton("Include job duties", "fa-solid fa-file-lines", "btn btn-secondary btn-sm", () => {
+        const checkbox = document.getElementById("s-search-scope");
+        if (checkbox) checkbox.checked = true;
+        void updateSearchTitlePlan();
+        dutiesBtn.setAttribute("aria-pressed", "true");
+        announce("Job duties search scope enabled. Review the updated search preview and run Search & Analyze.");
+        document.getElementById("search-jobs-btn")?.focus();
+    });
+    const sourcesBtn = createActionButton("Configure optional sources", "fa-solid fa-layer-group", "btn btn-secondary btn-sm", () => {
+        openSourceCoverageModal();
+    });
+    const importBtn = createActionButton("Add Job by URL", "fa-solid fa-link", "btn btn-primary btn-sm", () => {
+        showJobImportModal();
+    });
+    actions.append(expandBtn, dutiesBtn, sourcesBtn, importBtn);
+    zeroResultRecovery.appendChild(actions);
+    zeroResultRecovery.hidden = false;
+}
+
+async function refreshSourceCoverageSummary() {
+    if (!sourceCoverageSummaryBadge) return;
+    try {
+        const response = await fetch(`${API_URL}/api/sources/status`, { cache: "no-store" });
+        if (!response.ok) return;
+        const sources = await response.json();
+        if (!Array.isArray(sources)) return;
+        const activeCount = sources.filter(src => src.enabled && src.configured).length;
+        sourceCoverageSummaryBadge.textContent = `${activeCount} active`;
+        sourceCoverageSummaryBadge.hidden = false;
+    } catch {
+        // Never disrupt startup if status endpoint is temporarily unavailable.
+    }
+}
+
+async function openSourceCoverageModal() {
+    if (!sourceCoverageModal) return;
+    if (sourceCoverageLoading) {
+        sourceCoverageLoading.hidden = false;
+        sourceCoverageLoading.textContent = "Loading source status...";
+    }
+    if (sourceCoverageStatusList) sourceCoverageStatusList.replaceChildren();
+    if (searchSecretsSaveStatus) {
+        searchSecretsSaveStatus.className = "form-help provider-secret-save-status";
+        searchSecretsSaveStatus.textContent = "Enter a credential only when adding or replacing a source key.";
+    }
+    openAccessibleModal(sourceCoverageModal, document.getElementById("close-source-coverage-modal"));
+    try {
+        await loadSourceCoverageStatus();
+    } catch (error) {
+        if (sourceCoverageLoading) {
+            sourceCoverageLoading.hidden = false;
+            sourceCoverageLoading.textContent = error.message || "Could not load source coverage status.";
+        }
+    }
+}
+
+function hideSourceCoverageModal() {
+    closeAccessibleModal(sourceCoverageModal);
+}
+
+async function loadSourceCoverageStatus() {
+    const response = await fetch(`${API_URL}/api/sources/status`, { cache: "no-store" });
+    const sources = await response.json();
+    if (!response.ok || !Array.isArray(sources)) {
+        throw new Error(sources?.detail || "Could not load source coverage status.");
+    }
+    if (sourceCoverageLoading) sourceCoverageLoading.hidden = true;
+    if (sourceCoverageStatusList) sourceCoverageStatusList.replaceChildren();
+
+    const activeCount = sources.filter(src => src.enabled && src.configured).length;
+    if (sourceCoverageSummaryBadge) {
+        sourceCoverageSummaryBadge.textContent = `${activeCount} active`;
+        sourceCoverageSummaryBadge.hidden = false;
+    }
+
+    const byId = new Map(sources.map(src => [src.id, src]));
+    const setStatusBadge = (elId, configured, optionalOnly = false) => {
+        const el = document.getElementById(elId);
+        if (!el) return;
+        el.className = `secret-key-status ${configured ? "configured" : (optionalOnly ? "checking" : "missing")}`;
+        el.textContent = configured ? "Saved" : (optionalOnly ? "Optional" : "Not saved");
+    };
+    setStatusBadge("sc-usajobs-status", !!byId.get("usajobs")?.configured);
+    setStatusBadge("sc-adzuna-status", !!byId.get("adzuna")?.configured);
+    setStatusBadge("sc-serpapi-status", !!byId.get("serpapi")?.configured);
+    setStatusBadge("sc-brave-status", !!byId.get("brave")?.configured);
+    const museEnv = Array.isArray(byId.get("public_feeds")?.setup_env_vars) && byId.get("public_feeds").setup_env_vars.includes("THEMUSE_API_KEY");
+    if (document.getElementById("sc-themuse-status") && museEnv && document.getElementById("sc-themuse-status").textContent === "Checking…") {
+        document.getElementById("sc-themuse-status").textContent = "Optional";
+    }
+
+    const categoryLabels = {
+        free_ats: "Built-in Free ATS",
+        free_public: "Built-in Free Feeds",
+        free_public_sector: "Built-in Public Sector",
+        optional_keyed: "Optional Keyed Source",
+        opt_in: "Opt-in Source"
+    };
+
+    sources.forEach(src => {
+        if (!sourceCoverageStatusList) return;
+        const card = createElement("article", "source-coverage-item");
+        const header = createElement("div", "source-coverage-item-header");
+        const titleBox = createElement("div");
+        titleBox.appendChild(createElement("strong", "", String(src.label || src.id)));
+        titleBox.appendChild(createElement("span", "source-coverage-category", categoryLabels[src.category] || String(src.category || "")));
+
+        const isReady = !!src.enabled && !!src.configured;
+        const statusText = isReady
+            ? "Active"
+            : (src.requires_credentials && !src.configured ? "Key needed" : (src.enabled ? "Ready" : "Disabled"));
+        const statusVariant = isReady ? "configured" : (src.requires_credentials ? "missing" : "unavailable");
+        header.append(titleBox, createElement("span", `secret-key-status ${statusVariant}`, statusText));
+        card.appendChild(header);
+
+        if (src.notes) {
+            card.appendChild(createElement("p", "form-help", String(src.notes)));
+        }
+        const metaRow = createElement("div", "source-coverage-meta");
+        if (Array.isArray(src.setup_env_vars) && src.setup_env_vars.length) {
+            metaRow.appendChild(createElement("span", "source-env-vars", `Env: ${src.setup_env_vars.join(", ")}`));
+        }
+        const parsedSetup = safeHttpUrl(src.setup_url);
+        if (parsedSetup) {
+            const link = createElement("a", "credential-management-link", "Source / API docs");
+            link.href = parsedSetup.href;
+            link.target = "_blank";
+            link.rel = "noopener noreferrer";
+            link.referrerPolicy = "no-referrer";
+            metaRow.appendChild(link);
+        }
+        if (metaRow.childElementCount) card.appendChild(metaRow);
+        sourceCoverageStatusList.appendChild(card);
+    });
+}
+
+function updateSearchSecretSaveAvailability() {
+    if (!saveSearchSecretsBtn || !searchProviderSecretsForm) return;
+    const hasValue = Array.from(searchProviderSecretsForm.querySelectorAll("input"))
+        .some(input => !input.disabled && input.value.trim());
+    saveSearchSecretsBtn.disabled = !hasValue;
+}
+
+async function saveSearchProviderSecrets(event) {
+    event.preventDefault();
+    if (!searchProviderSecretsForm) return;
+    const payload = {};
+    const fields = [
+        ["sc-usajobs-api-key", "usajobs_api_key"],
+        ["sc-usajobs-user-agent", "usajobs_user_agent"],
+        ["sc-adzuna-app-id", "adzuna_app_id"],
+        ["sc-adzuna-app-key", "adzuna_app_key"],
+        ["sc-serpapi-api-key", "serpapi_api_key"],
+        ["sc-brave-api-key", "brave_search_api_key"],
+        ["sc-themuse-api-key", "themuse_api_key"]
+    ];
+    fields.forEach(([elId, key]) => {
+        const val = document.getElementById(elId)?.value.trim();
+        if (val) payload[key] = val;
+    });
+    if (!Object.keys(payload).length) return;
+
+    if (saveSearchSecretsBtn) saveSearchSecretsBtn.disabled = true;
+    if (searchSecretsSaveStatus) {
+        searchSecretsSaveStatus.className = "form-help provider-secret-save-status";
+        searchSecretsSaveStatus.textContent = "Saving search credentials securely…";
+    }
+    try {
+        const response = await fetch(`${API_URL}/api/sources/secrets`, {
+            method: "PUT",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(payload)
+        });
+        const result = await response.json();
+        if (!response.ok) throw new Error(result.detail || "Could not update search credentials.");
+        fields.forEach(([elId]) => {
+            const input = document.getElementById(elId);
+            if (input) input.value = "";
+        });
+        if (result.themuse_api_key_configured && document.getElementById("sc-themuse-status")) {
+            const museStatus = document.getElementById("sc-themuse-status");
+            museStatus.className = "secret-key-status configured";
+            museStatus.textContent = "Saved";
+        }
+        await loadSourceCoverageStatus();
+        if (searchSecretsSaveStatus) {
+            searchSecretsSaveStatus.className = "form-help provider-secret-save-status success";
+            searchSecretsSaveStatus.textContent = "Search credentials saved securely. Entered values were cleared from this page.";
+        }
+        logActivity("Search Source Credentials Updated", "Optional search source credentials were saved without exposing their values.", "success");
+    } catch (error) {
+        updateSearchSecretSaveAvailability();
+        if (searchSecretsSaveStatus) {
+            searchSecretsSaveStatus.className = "form-help provider-secret-save-status error";
+            searchSecretsSaveStatus.textContent = error.message || "Could not update search credentials.";
+        }
+    }
+}
 
 async function refreshSourceDiagnosticCount() {
     try {

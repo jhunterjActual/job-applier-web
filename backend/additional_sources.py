@@ -14,6 +14,7 @@ import urllib.request
 from discovery_sources import Budget, NoRedirect, SourceError, bounded_terms
 from candidate_filters import role_matches
 from operations import OperationCancelled
+import config
 
 ENABLED = ()  # Review source rights and detail path before enabling either source.
 PROVIDERS = ('udayton', 'ziprecruiter')
@@ -22,6 +23,22 @@ ZIP_ENDPOINT = 'https://api.ziprecruiter.com/mcp'
 MAX_BYTES = 1024 * 1024
 MAX_UD_PAGES = 5
 MAX_ZIP_CALLS = 6
+_UD_REQ_RE = re.compile(r'/en-us/job/([0-9]{1,12})(?:/|$)')
+
+
+def enabled_providers() -> tuple[str, ...]:
+    """Return active providers from module overrides or explicit opt-in env flags."""
+    active = list(ENABLED)
+    if config.is_udayton_enabled() and 'udayton' not in active:
+        active.append('udayton')
+    if config.is_ziprecruiter_enabled() and 'ziprecruiter' not in active:
+        active.append('ziprecruiter')
+    return tuple(p for p in active if p in PROVIDERS)
+
+
+def _ud_requisition_id(url: str) -> str:
+    match = _UD_REQ_RE.search(url or '')
+    return match.group(1) if match else ''
 
 
 def canonical_source_url(url):
@@ -114,7 +131,14 @@ class UDListing(HTMLParser):
                 raise SourceError('invalid_response')
             if identity not in self.seen:
                 self.seen.add(identity)
-                self.rows.append({'title': title, 'url': self.active, 'snippet': '', 'verify_query': True})
+                self.rows.append({
+                    'title': title,
+                    'url': self.active,
+                    'snippet': '',
+                    'verify_query': True,
+                    'requisition_id': identity,
+                    'source': 'udayton',
+                })
             self.active = None
 
 
@@ -174,11 +198,23 @@ def parse_zip_response(raw, request_id):
                     or any(not isinstance(row.get(key), str) or not row[key].strip() for key in ('title', 'company', 'location'))
                     or type(row.get('is_remote')) is not bool):
                 raise ValueError()
-            candidates.append({'title': row['title'][:180], 'url': url, 'snippet': '',
-                               'verify_query': True, 'feed_metadata': {
-                                   'url': url, 'location': row['location'][:240],
-                                   'work_arrangement': 'remote' if row['is_remote'] else '',
-                                   'employment_type': ''}})
+            jid = urllib.parse.parse_qs(urllib.parse.urlsplit(url).query).get('jid', [''])[0]
+            candidates.append({
+                'title': row['title'][:180],
+                'company': row['company'][:180],
+                'url': url,
+                'snippet': '',
+                'source': 'ziprecruiter',
+                'requisition_id': jid,
+                'verify_query': True,
+                'needs_detail_inspection': True,
+                'feed_metadata': {
+                    'url': url,
+                    'location': row['location'][:240],
+                    'work_arrangement': 'remote' if row['is_remote'] else '',
+                    'employment_type': '',
+                },
+            })
         # Full details remain independently inspected, never manufactured from cards.
         return candidates, meta['total'] > len(rows) or bool(data.get('warnings'))
     except (ValueError, TypeError, KeyError):
@@ -186,14 +222,15 @@ def parse_zip_response(raw, request_id):
 
 
 def collect(keywords, locations, health, check_cancelled):
-    if not ENABLED:
+    active_providers = enabled_providers()
+    if not active_providers:
         return []
     from discovery_sources import MAX_KEYWORDS
     terms, term_limited = bounded_terms(keywords, MAX_KEYWORDS)
     places, place_limited = bounded_terms(locations, 2)
     places = places or ['']
-    budget, found, seen = Budget(check_cancelled), [], set()
-    for provider in ENABLED:
+    budget, found, seen, seen_ud_reqs = Budget(check_cancelled), [], set(), set()
+    for provider in active_providers:
         if provider not in PROVIDERS or provider not in health:
             raise SourceError('invalid_catalog')
         info = health[provider]
@@ -207,7 +244,14 @@ def collect(keywords, locations, health, check_cancelled):
                 for page in range(1, MAX_UD_PAGES + 1):
                     rows, complete = parse_ud_listing(_request(
                         f'{UD_ORIGIN}/en-us/listing/?page={page}&page-items=20', budget))
-                    selected.extend(row for row in rows if role_matches(row['title'], terms))
+                    for row in rows:
+                        req_id = row.get('requisition_id') or _ud_requisition_id(row.get('url', ''))
+                        if req_id and req_id in seen_ud_reqs:
+                            continue
+                        if req_id:
+                            seen_ud_reqs.add(req_id)
+                        if role_matches(row['title'], terms):
+                            selected.append(row)
                     if complete:
                         break
                 if not complete:

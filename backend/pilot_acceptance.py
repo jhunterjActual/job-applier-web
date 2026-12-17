@@ -137,6 +137,8 @@ PROTECTED_TABLES = (
     "source_diagnostics",
     "headquarters_cache",
     "search_runs",
+    "discovery_cursors",
+    "job_provenance",
 )
 BROKER_TABLES = (
     "search_run_claim_queue",

@@ -275,18 +275,113 @@ def _minimized_search_result(result: Mapping[str, object]) -> dict[str, object]:
     return payload
 
 
+def _sanitize_coverage_summary(raw_coverage: Mapping[str, object]) -> dict[str, object]:
+    from source_diagnostics import ALLOWED_PROVIDERS, MAX_COVERAGE_PROVIDERS, _bounded_counter
+
+    raw_providers = raw_coverage.get("providers")
+    providers: dict[str, dict[str, object]] = {}
+    if isinstance(raw_providers, Mapping):
+        for raw_prov in sorted(raw_providers):
+            if len(providers) >= MAX_COVERAGE_PROVIDERS:
+                break
+            if not isinstance(raw_prov, str):
+                continue
+            prov = raw_prov.strip().lower()
+            if prov not in ALLOWED_PROVIDERS:
+                continue
+            entry = raw_providers.get(raw_prov)
+            if not isinstance(entry, Mapping):
+                continue
+            providers[prov] = {
+                "pages_read": _bounded_counter(entry.get("pages_read")),
+                "rows_read": _bounded_counter(entry.get("rows_read")),
+                "advertised_rows": _bounded_counter(entry.get("advertised_rows")),
+                "role_excluded": _bounded_counter(entry.get("role_excluded")),
+                "location_excluded": _bounded_counter(entry.get("location_excluded")),
+                "accepted": _bounded_counter(entry.get("accepted")),
+                "dedup_merged": _bounded_counter(entry.get("dedup_merged")),
+                "uncertain_duplicates": _bounded_counter(entry.get("uncertain_duplicates")),
+                "hard_filtered": _bounded_counter(entry.get("hard_filtered")),
+                "below_minimum": _bounded_counter(entry.get("below_minimum")),
+                "scoring_errors": _bounded_counter(entry.get("scoring_errors")),
+                "deterministic_scored": _bounded_counter(entry.get("deterministic_scored")),
+                "failed_boards": _bounded_counter(entry.get("failed_boards")),
+                "source_failures": _bounded_counter(entry.get("source_failures")),
+                "capped": bool(entry.get("capped")),
+            }
+
+    raw_totals = raw_coverage.get("totals")
+    totals_map = raw_totals if isinstance(raw_totals, Mapping) else {}
+    totals = {
+        key: _bounded_counter(totals_map.get(key))
+        for key in (
+            "active_providers", "pages_read", "rows_read", "advertised_rows",
+            "role_excluded", "location_excluded", "accepted", "dedup_merged",
+            "uncertain_duplicates", "hard_filtered", "below_minimum",
+            "scoring_errors", "deterministic_scored", "source_failures",
+            "capped_providers",
+        )
+    }
+    return {"providers": providers, "totals": totals}
+
+
+def _sanitize_zero_result_outcome(raw_outcome: Mapping[str, object]) -> dict[str, object] | None:
+    classification = str(raw_outcome.get("classification") or "").strip().lower()
+    if classification not in {"has_matches", "filter_excluded", "source_error", "sparse_market", "already_known"}:
+        return None
+    from search_review import bounded_text
+    from source_diagnostics import _bounded_counter
+
+    allowed_actions = {"expand_metro", "search_duties", "configure_sources", "import_url"}
+    hints = []
+    raw_hints = raw_outcome.get("recovery_hints")
+    if isinstance(raw_hints, list):
+        for hint in raw_hints[:6]:
+            if not isinstance(hint, Mapping):
+                continue
+            action = str(hint.get("action") or "").strip().lower()
+            if action not in allowed_actions:
+                continue
+            hints.append({
+                "action": action,
+                "label": bounded_text(str(hint.get("label") or ""), 80),
+                "reason": bounded_text(str(hint.get("reason") or ""), 200),
+            })
+    raw_metrics = raw_outcome.get("metrics")
+    metrics_map = raw_metrics if isinstance(raw_metrics, Mapping) else {}
+    metrics = {
+        key: _bounded_counter(metrics_map.get(key))
+        for key in ("discovered", "advertised_rows", "role_excluded", "location_excluded", "source_failures", "known")
+        if key in metrics_map
+    }
+    return {
+        "classification": classification,
+        "reason_summary": bounded_text(str(raw_outcome.get("reason_summary") or ""), 240),
+        "recovery_hints": hints,
+        "metrics": metrics,
+    }
+
+
 def minimized_search_result(result: Mapping[str, object]) -> dict[str, object]:
     """Retain measured aggregates on failures too, without filling old history."""
     payload = _minimized_search_result(result)
     from search_review import role_filter
     plan = result.get('role_filter')
     if isinstance(plan, dict):
-        payload['role_filter'] = role_filter(plan.get('titles'), plan.get('mode'))
+        payload['role_filter'] = role_filter(
+            plan.get('titles'),
+            plan.get('mode'),
+            search_scope=plan.get('search_scope'),
+            expand_metro=plan.get('expand_metro') if isinstance(plan.get('expand_metro'), bool) else None,
+            expanded_locations=plan.get('expanded_locations') if isinstance(plan.get('expanded_locations'), list) else None,
+        )
     counts = result.get("counts")
     if isinstance(counts, Mapping):
         safe_counts = payload.setdefault("counts", {})
         for name in ("discovered", "inspected", "accepted", "known", "filtered", "saved",
-                     "scored", "meeting_minimum"):
+                     "scored", "meeting_minimum",
+                     "hard_filtered", "below_minimum", "scoring_errors",
+                     "deterministic_scored", "dedup_merged", "uncertain_duplicates"):
             if type(counts.get(name)) is int:
                 safe_counts[name] = max(0, min(100_000, counts[name]))
     source_counts = result.get("source_counts")
@@ -298,6 +393,23 @@ def minimized_search_result(result: Mapping[str, object]) -> dict[str, object]:
         }
     if type(result.get("minimum_match_score")) is int:
         payload["minimum_match_score"] = max(0, min(100, result["minimum_match_score"]))
+    if isinstance(result.get("provider_health"), Mapping):
+        from source_diagnostics import build_coverage_summary
+        coverage = build_coverage_summary(dict(result))
+        if coverage.get("providers") or any(coverage.get("totals", {}).values()):
+            payload["source_coverage"] = coverage
+    elif isinstance(result.get("source_coverage"), Mapping):
+        payload["source_coverage"] = _sanitize_coverage_summary(result["source_coverage"])
+    if isinstance(result.get("zero_result_outcome"), Mapping):
+        sanitized_zro = _sanitize_zero_result_outcome(result["zero_result_outcome"])
+        if sanitized_zro is not None:
+            payload["zero_result_outcome"] = sanitized_zro
+    # Enforce < 16 KiB bound even with many active providers.
+    if "source_coverage" in payload and len(json.dumps(payload, separators=(",", ":")).encode("utf-8")) > MAX_RESULT_JSON_BYTES - 256:
+        providers_map = payload["source_coverage"].get("providers")
+        if isinstance(providers_map, dict):
+            while providers_map and len(json.dumps(payload, separators=(",", ":")).encode("utf-8")) > MAX_RESULT_JSON_BYTES - 256:
+                providers_map.pop(next(reversed(providers_map)))
     return payload
 
 

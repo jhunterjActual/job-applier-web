@@ -3,11 +3,31 @@
 import json
 import re
 import sqlite3
-from search_review import review_from_health, sanitize_review
 from datetime import date
+from search_review import review_from_health, sanitize_review
 
 
-ALLOWED_PROVIDERS = frozenset({"greenhouse", "lever", "ashby", "smartrecruiters", "weworkremotely", "jobicy"})
+ALLOWED_PROVIDERS = frozenset({
+    "greenhouse",
+    "lever",
+    "ashby",
+    "smartrecruiters",
+    "weworkremotely",
+    "jobicy",
+    "udayton",
+    "ziprecruiter",
+    "remotive",
+    "arbeitnow",
+    "himalayas",
+    "themuse",
+    "workday",
+    "jobaps",
+    "usajobs",
+    "adzuna",
+    "serpapi",
+    "brave",
+    "manual",
+})
 ALLOWED_CODES = frozenset({
     "url_format_drift",
     "content_format_drift",
@@ -24,6 +44,7 @@ MAX_HISTORY_RECORDS = 500
 DEFAULT_HISTORY_LIMIT = 100
 MAX_HISTORY_LIMIT = 500
 MAX_REPORT_GROUPS = 16
+MAX_COVERAGE_PROVIDERS = 25
 
 REPORTABLE_CODES = frozenset({
     "url_format_drift",
@@ -31,6 +52,15 @@ REPORTABLE_CODES = frozenset({
     "access_challenge",
     "provider_error",
 })
+
+SCORING_STAGE_COUNTERS = (
+    "hard_filtered",
+    "below_minimum",
+    "scoring_errors",
+    "deterministic_scored",
+    "dedup_merged",
+    "uncertain_duplicates",
+)
 
 DIRECT_COUNTERS = (
     "raw_candidates",
@@ -53,6 +83,7 @@ DIRECT_COUNTERS = (
     "coverage_location_excluded", "coverage_location_unknown", "coverage_metadata_matches",
     "coverage_duplicate_candidates", "coverage_detail_cap_excluded",
     "coverage_complete_boards", "coverage_failed_boards",
+    *SCORING_STAGE_COUNTERS,
 )
 REJECTION_COUNTERS = (
     "stale",
@@ -112,6 +143,113 @@ def safe_provider_counters(health: dict | None) -> dict[str, int]:
     counters["search_errors"] = _bounded_counter(len(errors) if isinstance(errors, list) else 0)
     counters["candidate_budget_exhausted"] = int(bool(health.get("candidate_budget_exhausted")))
     return counters
+
+
+def build_coverage_summary(snapshot: dict | None) -> dict:
+    """Build a compact, privacy-safe coverage & scoring summary bounded for result_json."""
+    snapshot = snapshot if isinstance(snapshot, dict) else {}
+    health_by_provider = snapshot.get("provider_health")
+    if not isinstance(health_by_provider, dict):
+        # Also allow passing provider_health directly if keys look like allowlisted providers.
+        if any(isinstance(k, str) and k.lower() in ALLOWED_PROVIDERS for k in snapshot):
+            health_by_provider = snapshot
+        else:
+            health_by_provider = {}
+
+    run_counts = snapshot.get("counts")
+    run_counts = run_counts if isinstance(run_counts, dict) else {}
+
+    providers_summary: dict[str, dict[str, int | bool]] = {}
+    totals = {
+        "active_providers": 0,
+        "pages_read": 0,
+        "rows_read": 0,
+        "advertised_rows": 0,
+        "role_excluded": 0,
+        "location_excluded": 0,
+        "accepted": 0,
+        "dedup_merged": 0,
+        "uncertain_duplicates": 0,
+        "hard_filtered": 0,
+        "below_minimum": 0,
+        "scoring_errors": 0,
+        "deterministic_scored": 0,
+        "source_failures": 0,
+        "capped_providers": 0,
+    }
+
+    for raw_provider in sorted(health_by_provider):
+        if len(providers_summary) >= MAX_COVERAGE_PROVIDERS:
+            break
+        if not isinstance(raw_provider, str):
+            continue
+        provider = raw_provider.strip().lower()
+        if provider not in ALLOWED_PROVIDERS:
+            continue
+        counters = safe_provider_counters(health_by_provider.get(raw_provider))
+        capped = bool(
+            counters["candidate_budget_exhausted"]
+            or counters["candidate_limit_hits"]
+            or counters["catalog_page_limits"]
+            or counters["catalog_request_limits"]
+            or counters["managed_page_limits"]
+            or counters["coverage_detail_cap_excluded"]
+        )
+        entry = {
+            "pages_read": counters["coverage_pages_read"],
+            "rows_read": counters["coverage_rows_read"],
+            "advertised_rows": counters["coverage_advertised_rows"],
+            "role_excluded": counters["coverage_role_excluded"],
+            "location_excluded": counters["coverage_location_excluded"],
+            "accepted": counters["accepted"],
+            "dedup_merged": counters["dedup_merged"],
+            "uncertain_duplicates": counters["uncertain_duplicates"],
+            "hard_filtered": counters["hard_filtered"],
+            "below_minimum": counters["below_minimum"],
+            "scoring_errors": counters["scoring_errors"],
+            "deterministic_scored": counters["deterministic_scored"],
+            "failed_boards": counters["coverage_failed_boards"],
+            "source_failures": counters["source_failures"],
+            "capped": capped,
+        }
+        has_activity = (
+            counters["source_attempts"] > 0
+            or counters["coverage_snapshots_read"] > 0
+            or capped
+            or any(v > 0 for k, v in entry.items() if k != "capped")
+        )
+        if not has_activity:
+            continue
+        providers_summary[provider] = entry
+        totals["active_providers"] += 1
+        for key in (
+            "pages_read",
+            "rows_read",
+            "advertised_rows",
+            "role_excluded",
+            "location_excluded",
+            "accepted",
+            "dedup_merged",
+            "uncertain_duplicates",
+            "hard_filtered",
+            "below_minimum",
+            "scoring_errors",
+            "deterministic_scored",
+            "source_failures",
+        ):
+            totals[key] = min(MAX_COUNTER_VALUE, totals[key] + int(entry[key]))
+        if capped:
+            totals["capped_providers"] += 1
+
+    # Incorporate run-level scoring/dedup counts if caller passed them outside provider_health.
+    for key in SCORING_STAGE_COUNTERS:
+        if key in run_counts and totals[key] == 0:
+            totals[key] = _bounded_counter(run_counts.get(key))
+
+    return {
+        "providers": providers_summary,
+        "totals": totals,
+    }
 
 
 def diagnostic_records(search_result):

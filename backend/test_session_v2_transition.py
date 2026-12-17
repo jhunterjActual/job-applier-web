@@ -32,6 +32,14 @@ class PlanTests(unittest.TestCase):
             with self.assertRaises(ops.OperationError):
                 transition.validate_plan(ops.encoded({**p,**changes}))
 
+    def test_discovery_head_is_in_heads_and_preserves_exact_policy(self):
+        self.assertIn('20261026_0024', transition.HEADS)
+        p = {**synthetic_plan(), 'schema': '20261026_0024'}
+        self.assertEqual(p, transition.validate_plan(ops.encoded(p)))
+        for changes in ({'cap': 24}, {'ttl': 601}, {'session_seconds': 3601}):
+            with self.assertRaises(ops.OperationError):
+                transition.validate_plan(ops.encoded({**p, **changes}))
+
     def test_0021_exact_policy_and_unknown_intermediate_heads_rejected(self):
         p={**synthetic_plan(),'schema':'20260929_0021'}
         self.assertEqual(p,transition.validate_plan(ops.encoded(p)))

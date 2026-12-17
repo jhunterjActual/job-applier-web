@@ -15,7 +15,9 @@ import json
 import os
 import re
 import secrets
-from typing import Iterator
+import sqlite3
+from datetime import datetime, timezone
+from typing import Callable, Iterator
 
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
@@ -35,6 +37,17 @@ ACTIVE_KEY_ID_ENVIRONMENT_VARIABLE = "CAREERTRELLIS_PROVIDER_SECRET_ACTIVE_KEY_I
 KEYRING_ENVIRONMENT_VARIABLE = "CAREERTRELLIS_PROVIDER_SECRET_KEYRING_B64"
 SHARED_SECRET_STORE = "postgres_encrypted"
 ALLOWED_PROVIDERS = frozenset({"gemini", "openai", "anthropic", "google_maps"})
+SEARCH_SECRET_PROVIDERS = frozenset({
+    "usajobs_api_key",
+    "usajobs_user_agent",
+    "adzuna_app_id",
+    "adzuna_app_key",
+    "adzuna_country",
+    "serpapi_api_key",
+    "brave_search_api_key",
+    "themuse_api_key",
+})
+ALL_SECRET_PROVIDERS = ALLOWED_PROVIDERS | SEARCH_SECRET_PROVIDERS
 KEY_ID_PATTERN = re.compile(r"^[A-Za-z0-9._-]{1,80}$")
 CIPHERTEXT_VERSION = 1
 NONCE_BYTES = 12
@@ -79,7 +92,7 @@ def _positive_user_id(value: object) -> int:
 
 def _provider(value: object) -> str:
     provider = str(value or "").strip().lower()
-    if provider not in ALLOWED_PROVIDERS:
+    if provider not in ALL_SECRET_PROVIDERS:
         raise ValueError("The provider credential type is not supported.")
     return provider
 
@@ -425,3 +438,145 @@ def current_provider_secret(provider: object) -> str:
 
 def current_provider_secret_configured(provider: object) -> bool:
     return provider_secret_configured(current_owner_user_id(), provider)
+
+
+def _sqlite_search_secrets(connection_factory: Callable[[], sqlite3.Connection] | None) -> dict[str, str]:
+    if connection_factory is None:
+        return {}
+    conn = None
+    try:
+        conn = connection_factory()
+        rows = conn.execute(
+            "SELECT provider, secret_value FROM search_provider_secrets"
+        ).fetchall()
+        result: dict[str, str] = {}
+        for row in rows:
+            provider = str(row["provider"] if isinstance(row, sqlite3.Row) else row[0]).strip().lower()
+            value = str(row["secret_value"] if isinstance(row, sqlite3.Row) else row[1]).strip()
+            if provider in SEARCH_SECRET_PROVIDERS and value:
+                result[provider] = value
+        return result
+    except (sqlite3.DatabaseError, KeyError, IndexError, TypeError):
+        return {}
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+
+def load_search_provider_credentials(
+    owner_user_id: object | None = None,
+    *,
+    sqlite_connection_factory: Callable[[], sqlite3.Connection] | None = None,
+) -> dict[str, str]:
+    """Resolve owner-scoped search credentials with environment fallback (never logged)."""
+    overrides: dict[str, str] = {}
+    try:
+        store_kind = provider_secret_store_kind()
+    except (ProviderSecretConfigurationError, config.RuntimeConfigurationError):
+        return config.get_search_provider_credentials({})
+
+    if store_kind == SHARED_SECRET_STORE:
+        uid = owner_user_id
+        if uid is None:
+            uid = _current_owner_user_id.get()
+        if uid is not None:
+            for provider in SEARCH_SECRET_PROVIDERS:
+                try:
+                    value = load_provider_secret(uid, provider)
+                except (
+                    ProviderSecretAuthorizationError,
+                    ProviderSecretConfigurationError,
+                    ProviderSecretIntegrityError,
+                    Exception,
+                ):
+                    value = ""
+                if value:
+                    overrides[provider] = value
+    else:
+        overrides = _sqlite_search_secrets(sqlite_connection_factory)
+
+    return config.get_search_provider_credentials(overrides)
+
+
+def save_search_provider_secrets(
+    updates: dict[object, object],
+    *,
+    owner_user_id: object | None = None,
+    sqlite_connection_factory: Callable[[], sqlite3.Connection] | None = None,
+) -> dict[str, bool]:
+    """Persist optional search-source credentials in the active dual-mode store."""
+    normalized_updates: dict[str, str] = {}
+    for raw_provider, raw_value in (updates or {}).items():
+        if raw_value is None:
+            continue
+        provider = str(raw_provider or "").strip().lower()
+        if provider not in SEARCH_SECRET_PROVIDERS:
+            raise ValueError("The search provider credential type is not supported.")
+        if not isinstance(raw_value, str):
+            raise ValueError("The provider credential must be text.")
+        cleaned = raw_value.strip()
+        if len(cleaned.encode("utf-8")) > MAXIMUM_SECRET_BYTES:
+            raise ValueError("The provider credential is too long.")
+        if provider == "adzuna_country" and cleaned:
+            cleaned = cleaned.lower()
+            if len(cleaned) != 2 or not cleaned.isalpha() or not cleaned.isascii():
+                raise ValueError("Adzuna country must be a 2-letter ISO country code.")
+        normalized_updates[provider] = cleaned
+
+    if provider_secret_store_kind() == SHARED_SECRET_STORE:
+        uid = owner_user_id if owner_user_id is not None else current_owner_user_id()
+        if normalized_updates:
+            update_provider_secrets(uid, normalized_updates)
+    else:
+        if sqlite_connection_factory is None:
+            raise ProviderSecretConfigurationError("Local SQLite connection factory is required.")
+        if normalized_updates:
+            now = datetime.now(timezone.utc).isoformat()
+            conn = sqlite_connection_factory()
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                for provider, secret_value in normalized_updates.items():
+                    if secret_value:
+                        conn.execute(
+                            """
+                            INSERT INTO search_provider_secrets (provider, secret_value, updated_at)
+                            VALUES (?, ?, ?)
+                            ON CONFLICT(provider) DO UPDATE SET
+                                secret_value = excluded.secret_value,
+                                updated_at = excluded.updated_at
+                            """,
+                            (provider, secret_value, now),
+                        )
+                    else:
+                        conn.execute(
+                            "DELETE FROM search_provider_secrets WHERE provider = ?",
+                            (provider,),
+                        )
+                conn.commit()
+            except Exception:
+                conn.rollback()
+                raise
+            finally:
+                conn.close()
+
+    return search_provider_secrets_status(
+        owner_user_id=owner_user_id,
+        sqlite_connection_factory=sqlite_connection_factory,
+    )
+
+
+def search_provider_secrets_status(
+    *,
+    owner_user_id: object | None = None,
+    sqlite_connection_factory: Callable[[], sqlite3.Connection] | None = None,
+) -> dict[str, bool]:
+    """Return non-secret boolean configured status for each optional search secret."""
+    creds = load_search_provider_credentials(
+        owner_user_id,
+        sqlite_connection_factory=sqlite_connection_factory,
+    )
+    status = {provider: bool(creds.get(provider)) for provider in sorted(SEARCH_SECRET_PROVIDERS)}
+    return status

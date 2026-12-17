@@ -167,11 +167,22 @@ class FactorRuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsInstance(runtime.removal_http,RemovalHTTP)
         await runtime.aclose(); self.assert_closed()
 
+    async def test_discovery_head_schema_preserves_factor_and_recovery_contract(self):
+        self.flags('1', '1')
+        os.environ['CAREERTRELLIS_AUTH_V2_RECOVERY_ENABLED'] = '1'
+        self.ready['schema'] = '20261026_0024'
+        runtime = await self.build()
+        self.assertIsInstance(runtime.removal_http, RemovalHTTP)
+        self.assertIsNotNone(runtime.recovery_http)
+        await runtime.aclose()
+        self.assert_closed()
+
     async def test_stale_missing_or_malformed_readiness_fails_before_factor_construction(self):
         self.flags('1','1')
         for ready in (None,True,{}, {'schema':'20260928_0018','functions_ready':True,'grants_ready':True},
                       {'schema':'20260929_0019','functions_ready':True,'grants_ready':True},
                       {'schema':'20260929_0022','functions_ready':True,'grants_ready':True},
+                      {'schema':'20261006_0024','functions_ready':True,'grants_ready':True},
                       {'schema':'20260929_0020','functions_ready':False,'grants_ready':True},
                       {'schema':'20260929_0020','functions_ready':True,'grants_ready':False},
                       {'schema':'20260929_0020','functions_ready':1,'grants_ready':True},
@@ -228,8 +239,9 @@ class RecoveryRuntimeTests(unittest.IsolatedAsyncioTestCase):
         from factor_runtime import recovery_readiness
         store = SimpleNamespace(_query=AsyncMock())
         good = {'schema': '20261005_0023', 'functions_ready': True, 'grants_ready': True}
-        store._query.return_value = good
-        await recovery_readiness(store, object())
+        for valid_schema in ('20261005_0023', '20261026_0024'):
+            store._query.return_value = {**good, 'schema': valid_schema}
+            await recovery_readiness(store, object())
         for changed in ({'schema': '20261005_0022'}, {'schema': '20260929_0021'},
                         {'schema': '20261006_0024'}, {'functions_ready': False},
                         {'grants_ready': False}, {'grants_ready': 1}):

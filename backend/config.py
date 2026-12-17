@@ -65,6 +65,14 @@ ACCOUNT_ERASURE_WORKER_FORBIDDEN_ENVIRONMENT_VARIABLES = frozenset({
     "WORKOS_COOKIE_PASSWORD",
     "WORKOS_REDIRECT_URI",
     "WORKOS_LOGOUT_RETURN_TO",
+    "USAJOBS_API_KEY",
+    "USAJOBS_USER_AGENT",
+    "ADZUNA_APP_ID",
+    "ADZUNA_APP_KEY",
+    "ADZUNA_COUNTRY",
+    "SERPAPI_API_KEY",
+    "BRAVE_SEARCH_API_KEY",
+    "THEMUSE_API_KEY",
 })
 
 # Paths
@@ -95,11 +103,43 @@ def get_runtime_environment() -> str:
     return environment
 
 
+VALID_DISCOVERY_MODES = frozenset({"legacy", "hybrid_feeds", "expanded"})
+
+
 def get_discovery_mode() -> str:
     mode = os.environ.get("CAREERTRELLIS_DISCOVERY_MODE", "legacy").strip()
-    if mode not in {"legacy", "hybrid_feeds"}:
+    if mode not in VALID_DISCOVERY_MODES:
         raise RuntimeConfigurationError("Discovery mode is invalid.")
     return mode
+
+
+def _truthy_flag(name: str, default: str = "0") -> bool:
+    return os.environ.get(name, default).strip().lower() in {"1", "true", "yes"}
+
+
+def is_expanded_sources_enabled() -> bool:
+    """Return True when expanded public/ATS/keyed search sources should run."""
+    mode = get_discovery_mode()
+    if mode == "expanded":
+        return True
+    if mode == "hybrid_feeds":
+        return _truthy_flag("CAREERTRELLIS_EXPANDED_SOURCES", "0")
+    return False
+
+
+def is_udayton_enabled() -> bool:
+    """Opt-in flag for University of Dayton PageUp discovery."""
+    return _truthy_flag("CAREERTRELLIS_ENABLE_UDAYTON", "0")
+
+
+def is_ziprecruiter_enabled() -> bool:
+    """Opt-in flag for ZipRecruiter MCP discovery."""
+    return _truthy_flag("CAREERTRELLIS_ENABLE_ZIPRECRUITER", "0")
+
+
+def get_employer_boards_override() -> str:
+    """Return optional JSON string or file path overriding/extending employer ATS boards."""
+    return os.environ.get("CAREERTRELLIS_EMPLOYER_BOARDS_JSON", "").strip()
 
 
 def get_serper_api_key() -> str:
@@ -326,3 +366,66 @@ def get_google_maps_api_key() -> str:
 def get_nominatim_base_url() -> str:
     """Return the configurable Nominatim endpoint for public or self-hosted use."""
     return os.environ.get("NOMINATIM_BASE_URL") or NOMINATIM_BASE_URL
+
+
+def _resolve_search_provider_setting(
+    env_name: str,
+    overrides: dict[str, str] | None = None,
+    *,
+    default: str = "",
+) -> str:
+    if isinstance(overrides, dict):
+        for candidate_key in (env_name, env_name.lower()):
+            value = overrides.get(candidate_key)
+            if isinstance(value, str) and value.strip():
+                return value.strip()
+    return os.environ.get(env_name, default).strip()
+
+
+def get_usajobs_api_key(overrides: dict[str, str] | None = None) -> str:
+    return _resolve_search_provider_setting("USAJOBS_API_KEY", overrides)
+
+
+def get_usajobs_user_agent(overrides: dict[str, str] | None = None) -> str:
+    return _resolve_search_provider_setting("USAJOBS_USER_AGENT", overrides)
+
+
+def get_adzuna_app_id(overrides: dict[str, str] | None = None) -> str:
+    return _resolve_search_provider_setting("ADZUNA_APP_ID", overrides)
+
+
+def get_adzuna_app_key(overrides: dict[str, str] | None = None) -> str:
+    return _resolve_search_provider_setting("ADZUNA_APP_KEY", overrides)
+
+
+def get_adzuna_country(overrides: dict[str, str] | None = None) -> str:
+    raw = _resolve_search_provider_setting("ADZUNA_COUNTRY", overrides, default="us").lower()
+    if len(raw) == 2 and raw.isalpha() and raw.isascii():
+        return raw
+    return "us"
+
+
+def get_serpapi_api_key(overrides: dict[str, str] | None = None) -> str:
+    return _resolve_search_provider_setting("SERPAPI_API_KEY", overrides)
+
+
+def get_brave_search_api_key(overrides: dict[str, str] | None = None) -> str:
+    return _resolve_search_provider_setting("BRAVE_SEARCH_API_KEY", overrides)
+
+
+def get_themuse_api_key(overrides: dict[str, str] | None = None) -> str:
+    return _resolve_search_provider_setting("THEMUSE_API_KEY", overrides)
+
+
+def get_search_provider_credentials(overrides: dict[str, str] | None = None) -> dict[str, str]:
+    """Return normalized optional search provider credentials without logging them."""
+    return {
+        "usajobs_api_key": get_usajobs_api_key(overrides),
+        "usajobs_user_agent": get_usajobs_user_agent(overrides),
+        "adzuna_app_id": get_adzuna_app_id(overrides),
+        "adzuna_app_key": get_adzuna_app_key(overrides),
+        "adzuna_country": get_adzuna_country(overrides),
+        "serpapi_api_key": get_serpapi_api_key(overrides),
+        "brave_search_api_key": get_brave_search_api_key(overrides),
+        "themuse_api_key": get_themuse_api_key(overrides),
+    }

@@ -87,7 +87,7 @@ async def preflight(engine, binding):
                 {'db': identity_operator.DATABASE}) is True)
             await connection.exec_driver_sql('SET LOCAL ROLE careertrellis_schema_owner')
             require(await connection.scalar(text(
-                'SELECT version_num FROM careertrellis.alembic_version')) == '20261005_0023')
+                'SELECT version_num FROM careertrellis.alembic_version')) in ('20261005_0023', '20261026_0024'))
             await connection.exec_driver_sql('SET LOCAL ROLE careertrellis_admission_owner')
             require(await connection.scalar(text(
                 'SELECT binding FROM careertrellis_admission.identity_provider')) == binding)
